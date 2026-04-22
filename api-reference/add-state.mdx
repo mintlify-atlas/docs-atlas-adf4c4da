@@ -1,0 +1,133 @@
+---
+title: "addState — define persistent agent state"
+description: "Register a typed state slot with a default factory, optional persistence hooks, and middleware so agents can read and write structured session data."
+---
+
+`addState` registers a state definition in the global state registry. Agents list state names in their `states` array to gain access. At runtime the swarm maintains one state instance per `(clientId, stateName)` pair unless `shared: true`, in which case all clients share a single instance. State is read and written through `getState` / `setState` at runtime; middleware functions run on every write to validate or transform values before they are persisted.
+
+## Signature
+
+```typescript
+function addState<T extends unknown = any>(
+  stateSchema: IStateSchema<T>
+): StateName
+```
+
+## Parameters
+
+<ParamField path="stateSchema" type="IStateSchema<T>" required>
+  Configuration object for the state. `T` is the TypeScript type of the stored value.
+
+  <ParamField path="stateName" type="StateName" required>
+    Unique string identifier for this state within the swarm.
+  </ParamField>
+
+  <ParamField path="getDefaultState" type="(clientId: string, stateName: StateName) => T | Promise<T>" required>
+    Returns the initial value when no persisted or custom state exists. Called once per state instance on first access.
+  </ParamField>
+
+  <ParamField path="shared" type="boolean">
+    When `true`, a single state instance is shared across all clients. Initializes immediately on `addState`.
+  </ParamField>
+
+  <ParamField path="persist" type="boolean">
+    When `true`, the state value is serialized to persistent storage between restarts.
+  </ParamField>
+
+  <ParamField path="getState" type="(clientId: string, stateName: StateName, defaultState: T) => T | Promise<T>">
+    Custom loader called on first read. Override to hydrate from an external database instead of the built-in persistence layer.
+  </ParamField>
+
+  <ParamField path="setState" type="(state: T, clientId: string, stateName: StateName) => Promise<void> | void">
+    Custom writer called on every state update. Override to sync changes back to your database.
+  </ParamField>
+
+  <ParamField path="middlewares" type="IStateMiddleware<T>[]">
+    Array of async middleware functions applied in order on every write. Each middleware receives the new state and must return the (potentially modified) state. Throw to reject a write.
+  </ParamField>
+
+  <ParamField path="callbacks" type="Partial<IStateCallbacks<T>>">
+    Lifecycle hooks. Available hooks: `onInit`, `onDispose`, `onLoad`, `onRead`, `onWrite`.
+  </ParamField>
+
+  <ParamField path="docDescription" type="string">
+    Human-readable description for documentation and tooling introspection.
+  </ParamField>
+</ParamField>
+
+## Returns
+
+<ResponseField name="StateName" type="string" required>
+  The `stateName` value from the provided schema. Add this to an agent's `states` array to give the agent read/write access at runtime.
+</ResponseField>
+
+## Example
+
+```typescript
+import { addState } from "agent-swarm-kit";
+
+interface UserPreferences {
+  language: string;
+  timezone: string;
+  notificationsEnabled: boolean;
+}
+
+const USER_PREFS_STATE = addState<UserPreferences>({
+  stateName: "user_preferences",
+
+  getDefaultState: async (clientId) => ({
+    language: "en",
+    timezone: "UTC",
+    notificationsEnabled: true,
+  }),
+
+  // Hydrate from database on first access
+  getState: async (clientId, stateName, defaultState) => {
+    const saved = await db.preferences.findByClient(clientId);
+    return saved ?? defaultState;
+  },
+
+  // Persist every update back to the database
+  setState: async (state, clientId) => {
+    await db.preferences.upsert(clientId, state);
+  },
+
+  middlewares: [
+    // Validate that the language code is supported
+    async (state, clientId) => {
+      const supported = ["en", "fr", "de", "es", "ja"];
+      if (!supported.includes(state.language)) {
+        throw new Error(`Unsupported language: ${state.language}`);
+      }
+      return state;
+    },
+  ],
+
+  callbacks: {
+    onWrite: (state, clientId, stateName) => {
+      console.log(`[${stateName}] updated for ${clientId}:`, state);
+    },
+    onInit: (clientId, stateName) => {
+      console.log(`[${stateName}] initialized for ${clientId}`);
+    },
+  },
+
+  docDescription: "Per-client user preferences including language, timezone, and notification settings.",
+});
+```
+
+Read and write the state at runtime using `getState` / `setState`:
+
+```typescript
+import { getState, setState } from "agent-swarm-kit";
+
+// Read
+const prefs = await getState<UserPreferences>("user_preferences", clientId);
+
+// Write
+await setState<UserPreferences>(
+  "user_preferences",
+  (prev) => Promise.resolve({ ...prev, language: "fr" }),
+  clientId
+);
+```

@@ -1,0 +1,107 @@
+---
+title: "scope — create isolated execution contexts"
+description: "Run a function inside an isolated schema context with optional overrides for agents, completions, tools, and other schema services."
+---
+
+`scope` executes a callback inside a schema context that can override any registered schema service — agents, completions, pipelines, policies, storage, state, tools, and more. Code running inside `scope` reads from the overridden registries rather than the global ones. Once `scope` returns, all overrides are discarded and the global registries are unaffected.
+
+This makes `scope` the primary tool for **testing** and **isolated one-off agent runs** where you need to swap out a completion provider, inject a mock agent, or modify a prompt without affecting other sessions.
+
+```typescript
+function scope<T = any>(
+  runFn: () => Promise<T | void>,
+  options?: Partial<ScopeOptions>
+): Promise<T>
+```
+
+## Parameters
+
+<ParamField path="runFn" type="() => Promise<T | void>" required>
+  The function to execute inside the isolated context. Can call any agent-swarm-kit APIs; they will resolve schema lookups against the overridden registries provided in `options`.
+</ParamField>
+
+<ParamField path="options" type="Partial<ScopeOptions>">
+  An object of optional registry overrides. Any key you omit continues to use the current global registry. Available keys:
+
+  - `agentSchemaService`
+  - `completionSchemaService`
+  - `computeSchemaService`
+  - `embeddingSchemaService`
+  - `mcpSchemaService`
+  - `pipelineSchemaService`
+  - `policySchemaService`
+  - `stateSchemaService`
+  - `storageSchemaService`
+  - `swarmSchemaService`
+  - `toolSchemaService`
+  - `advisorSchemaService`
+  - `outlineSchemaService`
+</ParamField>
+
+<ResponseField name="result" type="Promise<T>">
+  The value returned by `runFn`.
+</ResponseField>
+
+## Example — override agent and completion for testing
+
+```typescript
+import { scope, overrideAgent, overrideCompletion, fork } from "agent-swarm-kit";
+import { randomString } from "functools-kit";
+
+// Run a complete agent interaction with a mock completion provider
+const response = await scope(async () => {
+  overrideCompletion({
+    completionName: "main-completion",
+    getCompletion: async ({ messages }) => ({
+      role: "assistant",
+      content: "Mocked response",
+    }),
+  });
+
+  overrideAgent({
+    agentName: "triage-agent",
+    systemDynamic: async () => "You are running in test mode.",
+  });
+
+  return await fork(
+    async (clientId, agentName) => {
+      // Exercise any business logic that calls the agent
+      return await myBusinessService.processRequest(clientId, agentName);
+    },
+    {
+      clientId: `test_${randomString()}`,
+      swarmName: "main-swarm",
+    }
+  );
+});
+
+console.log(response);
+```
+
+## Example — scoped report with dynamic prompt
+
+```typescript
+import { scope, overrideAgent, fork } from "agent-swarm-kit";
+import { randomString } from "functools-kit";
+
+const report = await scope(async () => {
+  overrideAgent({
+    agentName: "report-agent",
+    systemDynamic: async () =>
+      `Current date: ${new Date().toISOString()}. Prioritise recent data.`,
+    mcp: [],
+  });
+
+  return await fork(
+    async (clientId, agentName) => reportService.generate(clientId, agentName),
+    {
+      clientId: `report_${randomString()}`,
+      swarmName: "report-swarm",
+    }
+  );
+});
+```
+
+<Note>
+  `scope` only overrides schema lookups (how the library resolves agent definitions, completions, tools, etc.). It does not create a new session. Use `fork` inside `scope` when you also need an isolated client session.
+</Note>

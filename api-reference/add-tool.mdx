@@ -1,0 +1,171 @@
+---
+title: "addTool — define a callable tool for agents"
+description: "Register a typed tool with its execution handler, validation logic, availability check, and OpenAI-compatible function schema for agent tool-calling."
+---
+
+`addTool` registers a tool in the global tool registry. Agents reference tools by name in their `tools` array. When a model emits a tool-call request, the swarm resolves the name to the registered handler and invokes `call`. The function schema (`function` field) is sent to the LLM so it knows the tool's parameters; the `call` function runs the actual side-effect.
+
+## Signature
+
+```typescript
+function addTool<T extends any = Record<string, ToolValue>>(
+  toolSchema: IAgentTool<T>
+): ToolName
+```
+
+## Parameters
+
+<ParamField path="toolSchema" type="IAgentTool<T>" required>
+  Configuration object describing the tool. `T` is the type of the tool's parameter object.
+
+  <ParamField path="toolName" type="ToolName" required>
+    Unique string identifier for the tool within the swarm.
+  </ParamField>
+
+  <ParamField path="type" type="ITool['type']" required>
+    Tool type. Must be `"function"` for all current tool implementations.
+  </ParamField>
+
+  <ParamField path="function" type="ITool['function'] | ((clientId: string, agentName: AgentName) => ITool['function'] | Promise<ITool['function']>)">
+    The OpenAI-compatible function descriptor sent to the model. Includes `name`, `description`, and a JSON Schema `parameters` block. Accepts a static descriptor or a dynamic factory that receives `clientId` and `agentName`, enabling per-client parameter lists (for example, an enum populated from the user's own data).
+  </ParamField>
+
+  <ParamField path="call" type="(dto: ToolCallDto) => Promise<void>" required>
+    Executes the tool. Receives a `dto` object with the following fields:
+
+    <ParamField path="call.dto.toolId" type="string">
+      Unique identifier for this specific invocation.
+    </ParamField>
+
+    <ParamField path="call.dto.clientId" type="string">
+      Identifier for the session's client.
+    </ParamField>
+
+    <ParamField path="call.dto.agentName" type="AgentName">
+      Name of the agent that issued the tool call.
+    </ParamField>
+
+    <ParamField path="call.dto.toolName" type="ToolName">
+      Name of the tool being invoked.
+    </ParamField>
+
+    <ParamField path="call.dto.params" type="T">
+      Typed parameter object parsed from the model's JSON arguments.
+    </ParamField>
+
+    <ParamField path="call.dto.toolCalls" type="IToolCall[]">
+      Full array of tool calls in the current completion cycle.
+    </ParamField>
+
+    <ParamField path="call.dto.abortSignal" type="TAbortSignal">
+      Signal to abort the tool call if the session is cancelled.
+    </ParamField>
+
+    <ParamField path="call.dto.callReason" type="string">
+      Natural-language reason the model gave for invoking the tool.
+    </ParamField>
+
+    <ParamField path="call.dto.isLast" type="boolean">
+      `true` when this is the last tool call in the current batch.
+    </ParamField>
+  </ParamField>
+
+  <ParamField path="validate" type="(dto: { clientId: string; agentName: AgentName; toolCalls: IToolCall[]; params: T }) => Promise<boolean> | boolean">
+    Optional schema-level validation. Return `false` to prevent execution and surface an error to the model.
+  </ParamField>
+
+  <ParamField path="isAvailable" type="(clientId: string, agentName: AgentName, toolName: ToolName) => boolean | Promise<boolean>">
+    Optional availability check. When it returns `false`, the tool is removed from the function list sent to the LLM for that request, making it invisible to the model.
+  </ParamField>
+
+  <ParamField path="callbacks" type="Partial<IAgentToolCallbacks>">
+    Lifecycle hooks. Available hooks: `onBeforeCall`, `onAfterCall`, `onValidate`, `onCallError`.
+  </ParamField>
+
+  <ParamField path="docNote" type="string">
+    Optional documentation note for tooling and generated API references.
+  </ParamField>
+</ParamField>
+
+## Returns
+
+<ResponseField name="ToolName" type="string" required>
+  The `toolName` value from the provided schema. Add this to an agent's `tools` array to make the tool available.
+</ResponseField>
+
+## Example
+
+### Static function descriptor
+
+```typescript
+import { addTool, commitToolOutput } from "agent-swarm-kit";
+
+const LOOKUP_INVOICE = addTool<{ invoice_id: string }>({
+  toolName: "lookup_invoice",
+  type: "function",
+  function: {
+    name: "lookup_invoice",
+    description: "Retrieve an invoice by its ID.",
+    parameters: {
+      type: "object",
+      properties: {
+        invoice_id: {
+          type: "string",
+          description: "The unique invoice identifier, e.g. INV-00123.",
+        },
+      },
+      required: ["invoice_id"],
+    },
+  },
+  validate: ({ params }) => typeof params.invoice_id === "string",
+  call: async ({ toolId, clientId, agentName, params }) => {
+    const invoice = await db.invoices.findById(params.invoice_id);
+    const result = invoice
+      ? `Invoice ${invoice.id}: $${invoice.amount} — ${invoice.status}`
+      : `No invoice found for ID ${params.invoice_id}.`;
+    await commitToolOutput(toolId, result, clientId, agentName);
+  },
+  callbacks: {
+    onCallError: async (toolId, clientId, agentName, params, error) => {
+      console.error(`lookup_invoice failed for ${clientId}:`, error);
+    },
+  },
+  docNote: "Reads from the invoices table; requires read access.",
+});
+```
+
+### Dynamic function factory
+
+Use a factory when the tool's parameter schema depends on per-client data, such as populating an `enum` from the user's own dataset.
+
+```typescript
+import { addTool, commitToolOutput } from "agent-swarm-kit";
+
+const ROUTE_TO_SPECIALIST = addTool<{ specialist: string }>({
+  toolName: "route_to_specialist",
+  type: "function",
+  // Factory is called per-request so the enum reflects real-time availability
+  function: async (clientId, agentName) => {
+    const available = await getAvailableSpecialists(clientId);
+    return {
+      name: "route_to_specialist",
+      description: "Transfer the conversation to a specialist agent.",
+      parameters: {
+        type: "object",
+        properties: {
+          specialist: {
+            type: "string",
+            enum: available,
+            description: "Target specialist agent name.",
+          },
+        },
+        required: ["specialist"],
+      },
+    };
+  },
+  call: async ({ toolId, clientId, agentName, params }) => {
+    await changeToAgent(params.specialist, clientId);
+    await commitToolOutput(toolId, `Routed to ${params.specialist}.`, clientId, agentName);
+  },
+});
+```

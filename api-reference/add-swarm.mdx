@@ -1,0 +1,115 @@
+---
+title: "addSwarm — create and register a swarm"
+description: "Define a swarm of agents with a default entry point, navigation stack, optional policies, and persistence so sessions can be initiated against it."
+---
+
+`addSwarm` registers a swarm in the global swarm registry. A swarm is the root entity that client sessions connect to. It owns the navigation stack, tracks the active agent for each client, and applies content policies. You must call this function before opening any session with `session` or `complete`.
+
+## Signature
+
+```typescript
+function addSwarm(swarmSchema: ISwarmSchema): SwarmName
+```
+
+## Parameters
+
+<ParamField path="swarmSchema" type="ISwarmSchema" required>
+  Configuration object for the swarm. All fields below are properties of this object.
+
+  <ParamField path="swarmName" type="string" required>
+    Unique string identifier for the swarm within the system.
+  </ParamField>
+
+  <ParamField path="defaultAgent" type="AgentName" required>
+    The agent that handles new sessions when no navigation stack is set or when the stack is exhausted.
+  </ParamField>
+
+  <ParamField path="agentList" type="string[]" required>
+    Complete list of agent names that can be active within this swarm. All agents must have been registered with `addAgent`.
+  </ParamField>
+
+  <ParamField path="policies" type="PolicyName[]">
+    Array of policy names (registered with `addPolicy`) applied to every message flowing through this swarm.
+  </ParamField>
+
+  <ParamField path="persist" type="boolean">
+    When `true`, the navigation stack and active agent are serialized to persistent storage so they survive process restarts.
+  </ParamField>
+
+  <ParamField path="getNavigationStack" type="(clientId: string, swarmName: SwarmName) => Promise<AgentName[]> | AgentName[]">
+    Custom loader for the navigation stack. Called once when a session is initialized. Override to restore state from a database.
+  </ParamField>
+
+  <ParamField path="setNavigationStack" type="(clientId: string, navigationStack: AgentName[], swarmName: SwarmName) => Promise<void>">
+    Custom writer for the navigation stack. Called whenever the stack changes. Override to persist state to a database.
+  </ParamField>
+
+  <ParamField path="getActiveAgent" type="(clientId: string, swarmName: SwarmName, defaultAgent: AgentName) => Promise<AgentName> | AgentName">
+    Custom loader for the active agent. Falls back to `defaultAgent` if this function is not provided or returns falsy.
+  </ParamField>
+
+  <ParamField path="setActiveAgent" type="(clientId: string, agentName: AgentName, swarmName: SwarmName) => Promise<void> | void">
+    Custom writer for the active agent. Called whenever the active agent changes.
+  </ParamField>
+
+  <ParamField path="callbacks" type="Partial<ISwarmCallbacks>">
+    Lifecycle hooks for the swarm. Available hooks: `onConnect`, `onExecute`, `onRun`, `onEmit`, `onInit`, `onDispose`, `onAgentChanged`.
+  </ParamField>
+
+  <ParamField path="docDescription" type="string">
+    Human-readable description for documentation and tooling introspection.
+  </ParamField>
+</ParamField>
+
+## Returns
+
+<ResponseField name="SwarmName" type="string" required>
+  The `swarmName` value from the provided schema. Pass this to `session`, `complete`, or `getSwarm` to interact with the swarm.
+</ResponseField>
+
+## Example
+
+```typescript
+import { addAgent, addSwarm, addPolicy, session } from "agent-swarm-kit";
+
+const MAIN_SWARM = addSwarm({
+  swarmName: "main_swarm",
+  defaultAgent: "triage_agent",
+  agentList: ["triage_agent", "billing_agent", "support_agent"],
+  policies: ["profanity_policy"],
+
+  // Restore navigation state from Redis on each new session
+  getNavigationStack: async (clientId) => {
+    const raw = await redis.get(`nav:${clientId}`);
+    return raw ? JSON.parse(raw) : [];
+  },
+  setNavigationStack: async (clientId, stack) => {
+    await redis.set(`nav:${clientId}`, JSON.stringify(stack));
+  },
+  getActiveAgent: async (clientId, swarmName, defaultAgent) => {
+    return (await redis.get(`agent:${clientId}`)) ?? defaultAgent;
+  },
+  setActiveAgent: async (clientId, agentName) => {
+    await redis.set(`agent:${clientId}`, agentName);
+  },
+
+  callbacks: {
+    onConnect: (clientId, swarmName) => {
+      console.log(`Client ${clientId} connected to ${swarmName}`);
+    },
+    onAgentChanged: async (clientId, agentName, swarmName) => {
+      console.log(`${clientId} switched to ${agentName} in ${swarmName}`);
+    },
+    onDispose: (clientId, swarmName) => {
+      console.log(`Session ${clientId} ended in ${swarmName}`);
+    },
+  },
+
+  docDescription: "Primary customer-facing swarm routing users to specialist agents.",
+});
+
+// Start a session against the swarm
+const { complete, dispose } = session("user-123", MAIN_SWARM);
+const reply = await complete("Hello, I need help.");
+await dispose();
+```

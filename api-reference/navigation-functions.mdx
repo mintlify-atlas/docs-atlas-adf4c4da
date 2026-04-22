@@ -1,0 +1,205 @@
+---
+title: "Navigation functions: switch active agents"
+description: "Switch the active agent within a session, inspect the navigation stack, and query session and agent state with changeToAgent, hasSession, and related helpers."
+---
+
+Navigation functions let you move between agents inside a session and query the current navigation state. Agent switches are queued and guarded against circular routes automatically. All switch functions return `true` on success and `false` if the navigation was skipped (e.g. a circular route was detected).
+
+---
+
+## changeToAgent
+
+Switches the active agent for a client session to the specified agent. The change is queued so it never overlaps with an ongoing execution.
+
+```typescript
+function changeToAgent(
+  agentName: AgentName,
+  clientId: string
+): Promise<boolean>
+```
+
+<ParamField path="agentName" type="AgentName" required>
+  The name of the agent to activate. Must be registered in the current swarm.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ResponseField name="result" type="Promise<boolean>">
+  `true` if the agent was changed, `false` if the change was skipped (agent not in swarm or circular route detected).
+</ResponseField>
+
+### Example — navigation tool
+
+```typescript
+import { addTool, changeToAgent, execute } from "agent-swarm-kit";
+
+addTool({
+  toolName: "navigate-to-agent",
+  call: async ({ clientId, agentName: currentAgent, params }) => {
+    const success = await changeToAgent(params.to, clientId);
+    if (success) {
+      await execute("Navigation complete. Notify the user.", clientId, params.to);
+    }
+  },
+  function: {
+    name: "navigate-to-agent",
+    description: "Navigate to a specialised agent",
+    parameters: {
+      type: "object",
+      properties: {
+        to: { type: "string", description: "Target agent name" },
+      },
+      required: ["to"],
+    },
+  },
+});
+```
+
+---
+
+## changeToPrevAgent
+
+Navigates back to the previous agent in the navigation stack. If no previous agent exists, it falls back to the swarm's default agent.
+
+```typescript
+function changeToPrevAgent(clientId: string): Promise<boolean>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ResponseField name="result" type="Promise<boolean>">
+  `true` if the agent was changed, `false` if the change was skipped.
+</ResponseField>
+
+---
+
+## changeToDefaultAgent
+
+Navigates directly to the swarm's default agent as defined in the swarm schema.
+
+```typescript
+function changeToDefaultAgent(clientId: string): Promise<boolean>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ResponseField name="result" type="Promise<boolean>">
+  `true` if the agent was changed, `false` if skipped.
+</ResponseField>
+
+### Example — return home after task
+
+```typescript
+import { addTool, changeToDefaultAgent, execute } from "agent-swarm-kit";
+
+addTool({
+  toolName: "complete-and-return",
+  call: async ({ clientId, agentName, params }) => {
+    await doWork(params);
+    await changeToDefaultAgent(clientId);
+    await execute("Task complete. Returning to triage.", clientId, agentName);
+  },
+  // ...
+});
+```
+
+---
+
+## getAgentName
+
+Returns the name of the currently active agent for a session.
+
+```typescript
+function getAgentName(clientId: string): Promise<AgentName>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ResponseField name="result" type="Promise<AgentName>">
+  The name of the currently active agent.
+</ResponseField>
+
+---
+
+## hasSession
+
+Returns `true` if a session is currently registered for the given client ID. Synchronous — no `await` needed.
+
+```typescript
+function hasSession(clientId: string): boolean
+```
+
+<ParamField path="clientId" type="string" required>
+  The client ID to check.
+</ParamField>
+
+<ResponseField name="result" type="boolean">
+  `true` if an active session exists for `clientId`.
+</ResponseField>
+
+---
+
+## hasNavigation
+
+Checks whether a specific agent appears in the current navigation route (the history of agents the session has visited).
+
+```typescript
+function hasNavigation(clientId: string, agentName: AgentName): Promise<boolean>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent name to look up in the navigation route.
+</ParamField>
+
+<ResponseField name="result" type="Promise<boolean>">
+  `true` if `agentName` is in the current navigation route for this session.
+</ResponseField>
+
+---
+
+## getNavigationRoute
+
+Returns the full set of agent names that have been visited in this session's navigation history.
+
+```typescript
+function getNavigationRoute(clientId: string, swarmName: SwarmName): Set<AgentName>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="swarmName" type="SwarmName" required>
+  The swarm name associated with the session.
+</ParamField>
+
+<ResponseField name="result" type="Set<AgentName>">
+  A `Set` containing every agent name visited during this session.
+</ResponseField>
+
+### Example — guard against revisiting an agent
+
+```typescript
+import { hasNavigation, changeToAgent } from "agent-swarm-kit";
+
+async function navigateSafely(clientId: string, target: AgentName) {
+  const alreadyVisited = await hasNavigation(clientId, target);
+  if (alreadyVisited) {
+    console.warn(`Already visited ${target}, skipping navigation.`);
+    return;
+  }
+  await changeToAgent(target, clientId);
+}
+```

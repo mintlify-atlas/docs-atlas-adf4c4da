@@ -1,0 +1,310 @@
+---
+title: "Define agents and swarms in Agent Swarm Kit"
+description: "Learn how to configure agents with prompts, tools, and completions, then group them into swarms that route conversations across a multi-agent system."
+keywords: ["agent", "swarm", "addAgent", "addSwarm", "IAgentSchema", "ISwarmSchema", "multi-agent", "triage"]
+---
+
+Agents are the core actors in Agent Swarm Kit. Each agent has a prompt that defines its role, a completion model that generates its responses, and optional tools and storage it can access. Swarms group agents together and define which one handles incoming messages by default. This page walks through the full configuration schemas for both and shows how to wire them into a working multi-agent system.
+
+## Dependency inversion with string enums
+
+Before defining any agent, set up named constants using TypeScript enums or plain string constants. Every registration function (`addAgent`, `addSwarm`, `addTool`, etc.) returns the name it was given, so you can use the return value directly as a reference. Because agents are resolved lazily at runtime, you can split definitions across modules without circular imports.
+
+```typescript
+export enum AgentName {
+  TriageAgent = "triage-agent",
+  SalesAgent  = "sales-agent",
+  RefundAgent = "refund-agent",
+}
+
+export enum SwarmName {
+  MainSwarm = "navigation-swarm",
+}
+
+export enum ToolName {
+  NavigateTool = "navigate-tool",
+}
+
+export enum CompletionName {
+  MainCompletion = "navigate-completion",
+}
+```
+
+Pass these enum values wherever a name is expected. This keeps inter-module references explicit and avoids typos.
+
+## IAgentSchema fields
+
+Call `addAgent` with an `IAgentSchema` object to register an agent:
+
+```typescript
+import { addAgent } from "agent-swarm-kit";
+
+const TRIAGE_AGENT = addAgent({
+  agentName: AgentName.TriageAgent,
+  completion: CompletionName.MainCompletion,
+  prompt: "You are to triage a users request, and call a tool to transfer to the right agent.",
+  tools: [ToolName.NavigateTool],
+});
+```
+
+The schema accepts the following fields:
+
+<ParamField path="agentName" type="string" required>
+  Unique name for the agent within the swarm. Use a string enum value to avoid typos and enable cross-module references.
+</ParamField>
+
+<ParamField path="completion" type="string">
+  Name of the completion registered with `addCompletion`. Required unless `operator` is set to `true`.
+</ParamField>
+
+<ParamField path="prompt" type="string | (clientId, agentName) => string | Promise<string>">
+  Primary system-level instruction that guides the agent's behaviour. Can be a static string or a function that returns a string per client. The function receives `clientId` and `agentName` so you can personalise the prompt per session.
+</ParamField>
+
+<ParamField path="system" type="string | string[]">
+  Additional system messages appended after `prompt`. Typically used for tool-calling protocols or supplementary instructions. Accepts a single string or an array.
+</ParamField>
+
+<ParamField path="systemStatic" type="string | string[]">
+  Alias for `system`. Provides the same static system message(s).
+</ParamField>
+
+<ParamField path="systemDynamic" type="(clientId, agentName) => string | string[] | Promise<string | string[]>">
+  A callback that returns additional system messages at runtime. Called on every completion cycle, so the content can reflect live state. Used alongside `system` for injecting dynamic context such as the current date.
+</ParamField>
+
+<ParamField path="tools" type="string[]">
+  Array of tool names (registered with `addTool`) available to this agent. The LLM sees only the tools listed here.
+</ParamField>
+
+<ParamField path="storages" type="string[]">
+  Array of storage names (registered with `addStorage`) the agent can read from and write to. The `Storage` utility class enforces this list at runtime — calls targeting a storage not listed here will throw.
+</ParamField>
+
+<ParamField path="states" type="string[]">
+  Array of state names (registered with `addState`) the agent can access via the `State` utility class.
+</ParamField>
+
+<ParamField path="mcp" type="string[]">
+  Array of MCP server names (registered with `addMcp`) whose tools are exposed to this agent.
+</ParamField>
+
+<ParamField path="dependsOn" type="string[]">
+  Array of agent names this agent may navigate to via `changeToAgent`. Documents inter-agent dependencies and is used for schema validation.
+</ParamField>
+
+<ParamField path="validate" type="(output: string) => Promise<string | null>">
+  Custom validation function for the agent's raw output. Return `null` to accept the output, or return an error string to trigger the model recovery mechanism. The default validator rejects outputs that contain XML tags, bare JSON, or tool call references.
+</ParamField>
+
+<ParamField path="transform" type="(input, clientId, agentName) => string | Promise<string>">
+  Post-processes the raw text from the LLM before it is committed to history or returned to the session. Useful for stripping vendor-specific tokens or normalising whitespace.
+</ParamField>
+
+<ParamField path="map" type="(message, clientId, agentName) => ISwarmMessage | Promise<ISwarmMessage>">
+  Maps the full assistant message object after a completion cycle. Useful for models that encode tool calls as plain text — you can parse the text and convert it into structured `tool_calls` entries before the framework processes them.
+</ParamField>
+
+<ParamField path="mapToolCalls" type="(toolCalls, clientId, agentName) => IToolCall[] | Promise<IToolCall[]>">
+  Filters or rewrites the list of tool calls the model requested before they are executed. Useful for deduplication or prioritisation.
+</ParamField>
+
+<ParamField path="maxToolCalls" type="number">
+  Maximum number of tool calls allowed in a single completion cycle. Prevents runaway loops. Defaults to no limit.
+</ParamField>
+
+<ParamField path="keepMessages" type="number">
+  Limits the number of messages visible to this agent per completion call. Helps control context window usage for long conversations.
+</ParamField>
+
+<ParamField path="operator" type="boolean">
+  When `true`, the agent acts as a pass-through to a human operator rather than calling an LLM. Use with `connectOperator` to route messages to a human dashboard.
+</ParamField>
+
+<ParamField path="connectOperator" type="(clientId, agentName) => (message, next) => DisposeFn">
+  Factory that returns a connector function used when `operator` is `true`. The connector receives each incoming message and a `next` callback to push the human operator's reply back into the session.
+</ParamField>
+
+<ParamField path="callbacks" type="Partial<IAgentSchemaInternalCallbacks>">
+  Lifecycle hooks for the agent. See [Agent callbacks](#agent-callbacks) below.
+</ParamField>
+
+### Agent callbacks
+
+The `callbacks` field accepts an object with optional lifecycle hooks. All callbacks are called with at least `clientId` and `agentName`.
+
+| Callback | When it fires |
+|---|---|
+| `onInit` | Agent instance is created for a client |
+| `onDispose` | Agent instance is cleaned up |
+| `onExecute` | Agent begins processing input |
+| `onRun` | Agent runs statelessly (no history update) |
+| `onOutput` | Agent produces a final output string |
+| `onUserMessage` | A user message is committed |
+| `onAssistantMessage` | An assistant message is committed |
+| `onSystemMessage` | A system message is committed |
+| `onToolRequest` | The model requests tool calls |
+| `onToolOutput` | A tool's result is committed |
+| `onToolError` | A tool throws during execution |
+| `onFlush` | Agent history is cleared |
+| `onResurrect` | Model recovery is triggered |
+| `onAfterToolCalls` | All tool calls in a batch complete |
+
+## Multi-agent example: triage, sales, and refund
+
+The following example reproduces the navigation swarm from the README. A triage agent routes to either a sales agent or a refund agent using a shared navigation tool.
+
+```typescript
+import {
+  addAgent,
+  addCompletion,
+  addSwarm,
+  addTool,
+  changeToAgent,
+  execute,
+  session,
+  commitToolOutput,
+  Adapter,
+} from "agent-swarm-kit";
+import { Ollama } from "ollama";
+
+const ollama = new Ollama({ host: "http://localhost:11434" });
+
+const MOCK_COMPLETION = addCompletion({
+  completionName: "navigate-completion",
+  getCompletion: Adapter.fromOllama(ollama, "nemotron-mini:4b"),
+});
+
+const NAVIGATE_TOOL = addTool({
+  toolName: "navigate-tool",
+  type: "function",
+  call: async ({ toolId, clientId, agentName, params }) => {
+    await commitToolOutput(toolId, `Navigating to ${params.to}`, clientId, agentName);
+    await changeToAgent(params.to as string, clientId);
+    await execute("Navigation complete. Notify the user", clientId, agentName);
+  },
+  validate: async () => true,
+  function: {
+    name: "navigate-tool",
+    description: "Transfer the conversation to a different agent",
+    parameters: {
+      type: "object",
+      properties: {
+        to: {
+          type: "string",
+          description: "Target agent name: sales-agent or refund-agent",
+        },
+      },
+      required: ["to"],
+    },
+  },
+});
+
+const TRIAGE_AGENT = addAgent({
+  agentName: "triage-agent",
+  completion: MOCK_COMPLETION,
+  prompt: "You are to triage a users request, and call a tool to transfer to the right agent. There are two agents available: `sales-agent` and `refund-agent`",
+  tools: [NAVIGATE_TOOL],
+  dependsOn: ["sales-agent", "refund-agent"],
+});
+
+const SALES_AGENT = addAgent({
+  agentName: "sales-agent",
+  completion: MOCK_COMPLETION,
+  prompt: "You are a sales agent that handles all actions related to placing the order to purchase an item.",
+  tools: [NAVIGATE_TOOL],
+  dependsOn: ["triage-agent"],
+});
+
+const REFUND_AGENT = addAgent({
+  agentName: "refund-agent",
+  completion: MOCK_COMPLETION,
+  prompt: "You are a refund agent that handles all actions related to refunds after a return has been processed.",
+  tools: [NAVIGATE_TOOL],
+  dependsOn: ["triage-agent"],
+});
+
+const TEST_SWARM = addSwarm({
+  agentList: [TRIAGE_AGENT, SALES_AGENT, REFUND_AGENT],
+  defaultAgent: TRIAGE_AGENT,
+  swarmName: "navigation-swarm",
+});
+```
+
+<Note>
+  Each agent lists the others in `dependsOn`. This is not required for the swarm to function, but it documents inter-agent relationships and is used by the schema validator to catch broken references.
+</Note>
+
+## ISwarmSchema fields
+
+Call `addSwarm` with an `ISwarmSchema` object to register a swarm:
+
+```typescript
+import { addSwarm } from "agent-swarm-kit";
+
+const TEST_SWARM = addSwarm({
+  swarmName: "navigation-swarm",
+  agentList: ["triage-agent", "sales-agent", "refund-agent"],
+  defaultAgent: "triage-agent",
+});
+```
+
+<ParamField path="swarmName" type="string" required>
+  Unique name for the swarm. Pass this to `session`, `makeConnection`, or `Chat.beginChat` to create client connections.
+</ParamField>
+
+<ParamField path="agentList" type="string[]" required>
+  Names of all agents that belong to this swarm. Any agent referenced in a tool call via `changeToAgent` must appear here.
+</ParamField>
+
+<ParamField path="defaultAgent" type="string" required>
+  Name of the agent that handles incoming messages when no other agent is active. This is the entry point for new sessions.
+</ParamField>
+
+<ParamField path="persist" type="boolean">
+  When `true`, the active agent and navigation stack are serialised to persistent storage across server restarts. Requires `getActiveAgent`, `setActiveAgent`, `getNavigationStack`, and `setNavigationStack` to be implemented.
+</ParamField>
+
+<ParamField path="getActiveAgent" type="(clientId, swarmName, defaultAgent) => AgentName | Promise<AgentName>">
+  Called when a session initialises to restore the previously active agent. Return `defaultAgent` if no record exists.
+</ParamField>
+
+<ParamField path="setActiveAgent" type="(clientId, agentName, swarmName) => void | Promise<void>">
+  Called after every agent change to persist the new active agent.
+</ParamField>
+
+<ParamField path="getNavigationStack" type="(clientId, swarmName) => AgentName[] | Promise<AgentName[]>">
+  Returns the navigation history stack so sessions can restore their position after a restart.
+</ParamField>
+
+<ParamField path="setNavigationStack" type="(clientId, stack, swarmName) => void | Promise<void>">
+  Persists the navigation stack after it changes.
+</ParamField>
+
+<ParamField path="policies" type="string[]">
+  Names of policies (registered with `addPolicy`) applied to this swarm. Policies can reject messages or ban clients before the agent processes them.
+</ParamField>
+
+<ParamField path="callbacks" type="Partial<ISwarmCallbacks>">
+  Lifecycle hooks for swarm-level events: `onConnect`, `onDispose`, `onInit`, `onExecute`, `onRun`, `onEmit`, and `onAgentChanged`.
+</ParamField>
+
+## The operator field for human handoff
+
+Set `operator: true` on an agent to make it a human passthrough instead of an LLM. Provide `connectOperator` to relay messages to and from a human dashboard:
+
+```typescript
+addAgent({
+  agentName: "human-operator",
+  operator: true,
+  connectOperator: (clientId, agentName) => (message, next) => {
+    // Send message to human dashboard and call next() with their reply
+    dashboard.send(clientId, message, (reply) => next(reply));
+
+    // Return a cleanup function
+    return () => dashboard.disconnect(clientId);
+  },
+});
+```
+
+When the triage agent calls `changeToAgent("human-operator", clientId)`, the session routes subsequent messages to the human via `connectOperator` until the operator navigates back.

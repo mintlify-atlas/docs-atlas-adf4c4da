@@ -1,0 +1,105 @@
+---
+title: "addPipeline — define an agent pipeline"
+description: "Register a named pipeline with a typed payload and execute function so multi-step agent workflows can be triggered against a specific client session."
+---
+
+`addPipeline` registers an agent pipeline in the global pipeline registry. A pipeline encapsulates a multi-step workflow that runs on behalf of a client: the `execute` function receives a `clientId`, the target `agentName`, and a typed `payload`, then orchestrates whatever sequence of agent calls, state updates, or external operations the workflow requires. Pipelines are invoked at runtime with `runPipeline`.
+
+## Signature
+
+```typescript
+function addPipeline<Payload extends object = any>(
+  pipelineSchema: IPipelineSchema<Payload>
+): PipelineName
+```
+
+## Parameters
+
+<ParamField path="pipelineSchema" type="IPipelineSchema<Payload>" required>
+  Configuration object for the pipeline. `Payload` is the TypeScript type of the data passed to `execute`.
+
+  <ParamField path="pipelineName" type="PipelineName" required>
+    Unique string identifier for this pipeline within the system.
+  </ParamField>
+
+  <ParamField path="execute" type="<T = any>(clientId: string, agentName: AgentName, payload: Payload) => Promise<T | void>" required>
+    The pipeline's main logic. Receives the `clientId` identifying the session, the `agentName` of the entry-point agent, and the typed `payload`. May return a typed result or `void`.
+  </ParamField>
+
+  <ParamField path="callbacks" type="Partial<IPipelineCallbacks<Payload>>">
+    Lifecycle hooks for pipeline execution. Available hooks:
+
+    - `onStart(clientId, pipelineName, payload)` — called when execution begins.
+    - `onEnd(clientId, pipelineName, payload, isError)` — called when execution completes, whether or not it errored.
+    - `onError(clientId, pipelineName, payload, error)` — called when execution throws.
+  </ParamField>
+</ParamField>
+
+## Returns
+
+<ResponseField name="PipelineName" type="string" required>
+  The `pipelineName` value from the provided schema. Pass this to `runPipeline` to trigger the workflow.
+</ResponseField>
+
+## Example
+
+```typescript
+import { addPipeline, complete } from "agent-swarm-kit";
+
+interface OnboardingPayload {
+  userId: string;
+  email: string;
+  plan: "free" | "pro" | "enterprise";
+}
+
+const ONBOARDING_PIPELINE = addPipeline<OnboardingPayload>({
+  pipelineName: "user_onboarding",
+
+  execute: async (clientId, agentName, payload) => {
+    // Step 1 – welcome message
+    const welcome = await complete(
+      `Greet the user ${payload.email} and explain their ${payload.plan} plan benefits.`,
+      clientId
+    );
+
+    // Step 2 – provision resources for pro/enterprise users
+    if (payload.plan !== "free") {
+      await provisionResources(payload.userId, payload.plan);
+      await complete(
+        "Inform the user that their workspace has been provisioned and is ready.",
+        clientId
+      );
+    }
+
+    // Step 3 – send a summary email
+    await sendEmail(payload.email, "Welcome!", welcome);
+
+    return { success: true, userId: payload.userId };
+  },
+
+  callbacks: {
+    onStart: (clientId, pipelineName, payload) => {
+      console.log(`[${pipelineName}] starting for ${clientId} (plan: ${payload.plan})`);
+    },
+    onEnd: (clientId, pipelineName, payload, isError) => {
+      console.log(`[${pipelineName}] finished for ${clientId}, error=${isError}`);
+    },
+    onError: (clientId, pipelineName, payload, error) => {
+      console.error(`[${pipelineName}] failed for ${clientId}:`, error);
+    },
+  },
+});
+```
+
+Invoke the pipeline at runtime:
+
+```typescript
+import { runPipeline } from "agent-swarm-kit";
+
+const result = await runPipeline(
+  ONBOARDING_PIPELINE,
+  "triage_agent",
+  { userId: "u-001", email: "alice@example.com", plan: "pro" },
+  "client-session-123"
+);
+```

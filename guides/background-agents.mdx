@@ -1,0 +1,171 @@
+---
+title: "Run background agents with fork and scope"
+description: "Use fork() and scope() to spin up isolated agent sessions for parallel data processing, report generation, and analytics — without touching the main chat."
+keywords: ["fork", "scope", "background agents", "parallel execution", "runStateless", "makeConnection"]
+---
+
+Agent Swarm Kit supports a POSIX-inspired `fork` mechanism that creates a fully isolated client session from inside any context — a scheduled job, a REST endpoint, or another agent tool — without interfering with active chat sessions. Combined with `scope()` for schema isolation, this lets you run long-running analytics, generate reports, or call agents from server-side workers while the primary WebSocket sessions remain unaffected.
+
+## `fork` — isolated one-shot sessions
+
+`fork(runFn, options)` creates a temporary session keyed by `clientId`, runs your function, then automatically disposes the session and all associated resources.
+
+```typescript
+import { fork } from "agent-swarm-kit";
+
+const result = await fork(
+  async (clientId, agentName) => {
+    // clientId and agentName are injected by the framework
+    return await myPrivateService.generateReport(clientId, agentName);
+  },
+  {
+    clientId: "bg-report-abc123",   // must be unique; use randomString() in production
+    swarmName: "report-swarm",
+    onError: (err) => console.error("Background session failed:", err),
+  }
+);
+```
+
+<Warning>
+  `fork` throws if a session already exists for the given `clientId`. Always generate a unique ID (e.g., `randomString()` from `functools-kit`) rather than re-using chat client IDs.
+</Warning>
+
+## `scope` — schema context isolation
+
+`scope(runFn, options?)` forks the schema registry so that any override applied inside it does not affect the global registry. It is the complement to `fork`: use `scope` when you need to customise the agent configuration for a background job without touching the running swarm.
+
+```typescript
+import { scope, overrideAgent } from "agent-swarm-kit";
+
+const result = await scope(async () => {
+  // Override only applies inside this closure
+  await overrideAgent({
+    agentName: "report-agent",
+    mcp: [],  // disable MCP tools for this isolated run
+    systemDynamic: async () => [`Current date: ${new Date().toISOString()}`],
+  });
+
+  return await fork(myReportFn, { clientId: generateId(), swarmName: "report-swarm" });
+});
+```
+
+## Complete example: BTC report generation
+
+The following code is a production pattern taken from a real trading analytics service. It combines `scope`, `overrideAgent`, and `fork` to generate a background Bitcoin swing-range report on a 30-minute TTL cache.
+
+```typescript
+import { fork, overrideAgent, scope } from "agent-swarm-kit";
+import { randomString, str, ttl } from "functools-kit";
+import { SwarmName } from "../enum/SwarmName";
+import { AgentName } from "../enum/AgentName";
+
+const REPORT_TTL = 30 * 60 * 1_000; // 30 minutes
+
+export class SwingRangeReportPublicService {
+  public getBtcReport = ttl(
+    async () => {
+      return await scope(async () => {
+        // Customise the report agent for this isolated run only
+        overrideAgent({
+          agentName: AgentName.ReportAgent,
+          systemDynamic: async () =>
+            str.newline([
+              `Current date/time: ${new Date().toISOString()}`,
+              "In the report, be sure to write the date of the indicators you refer to.",
+              "Give priority to the last relevant indicator in the report",
+            ]),
+          mcp: [], // no external MCP tools for background reports
+        });
+
+        // Fork a fresh isolated session in the report swarm
+        return await fork(
+          async (clientId, agentName) => {
+            return await this.swingRangeReportPrivateService.getBtcReport(
+              clientId,
+              agentName
+            );
+          },
+          {
+            clientId: `swing-range-report_${randomString()}`,
+            swarmName: SwarmName.ReportSwarm,
+          }
+        );
+      });
+    },
+    { timeout: REPORT_TTL }
+  );
+}
+```
+
+This pattern works because:
+
+1. **`scope`** creates a private copy of the schema registry — no other sessions see the `overrideAgent` call.
+2. **`overrideAgent`** removes MCP tools and injects the current timestamp into the system prompt.
+3. **`fork`** opens a one-shot isolated session, executes the report generation, and cleans up automatically.
+4. **`ttl`** caches the result for 30 minutes so the LLM is only queried once per window.
+
+## `runStateless` — single-call stateless execution
+
+When you need a single agent response with no history or session overhead, use `runStateless`. It does not create a persistent session and does not retain message history.
+
+```typescript
+import { runStateless } from "agent-swarm-kit";
+
+const answer = await runStateless(
+  "Summarise the last 24 hours of BTC price action.",
+  "bg-client-xyz",
+  "btc-trader-agent"
+);
+```
+
+<Note>
+  `runStateless` is useful for server-side enrichment tasks: generate a short description, classify user input, or transform data — anything that doesn't need context from previous messages.
+</Note>
+
+## `makeConnection` — pub/sub WebSocket pattern
+
+For persistent WebSocket sessions with a publish-subscribe model, use `makeConnection`. It returns a `receive` function that you feed incoming messages to, while outgoing messages are pushed via your callback.
+
+```typescript
+import { makeConnection, disposeConnection } from "agent-swarm-kit";
+import { Subject } from "rxjs";
+
+app.get("/api/v1/session/:clientId", upgradeWebSocket((ctx) => {
+  const clientId = ctx.req.param("clientId");
+  const incomingSubject = new Subject<string>();
+
+  return {
+    onOpen(_, ws) {
+      const receive = makeConnection(
+        async (outgoing) => ws.send(JSON.stringify(outgoing)),
+        clientId,
+        "trading-swarm"
+      );
+      incomingSubject.subscribe(receive);
+    },
+    onMessage(event) {
+      incomingSubject.next(JSON.parse(event.data.toString()).data);
+    },
+    onClose: async () => {
+      await disposeConnection(clientId, "trading-swarm");
+    },
+  };
+}));
+```
+
+## Use cases
+
+<CardGroup cols={2}>
+  <Card title="Financial analytics" icon="chart-line">
+    Generate market reports, calculate portfolio metrics, or run backtests without blocking user sessions.
+  </Card>
+  <Card title="Report generation" icon="file-text">
+    Produce structured PDF or Markdown reports on a schedule by forking an agent into a `scope`-isolated context.
+  </Card>
+  <Card title="Data processing pipelines" icon="database">
+    Process bulk data (embeddings, indexing, enrichment) by forking temporary agent sessions per record.
+  </Card>
+  <Card title="Scheduled agent jobs" icon="clock">
+    Use `fork` inside a cron job or message queue consumer to run agents on a fixed schedule.
+  </Card>
+</CardGroup>

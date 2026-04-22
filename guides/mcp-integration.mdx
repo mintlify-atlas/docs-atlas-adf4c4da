@@ -1,0 +1,173 @@
+---
+title: "Integrate MCP servers with agents"
+description: "Connect agents to Model Context Protocol servers to expose external tools written in any language — C#, Python, Go — directly inside your swarm."
+keywords: ["mcp", "model context protocol", "external tools", "addMCP", "agent tools"]
+---
+
+The Model Context Protocol (MCP) is an open standard, originally developed for Claude Desktop, that lets you expose tools from any process — regardless of language — over a simple client-server wire format. Agent Swarm Kit treats each MCP server as a named registry of tools that an agent can call alongside its regular TypeScript tools. When the LLM requests a tool that belongs to an MCP, the framework routes the call, commits the output, and continues execution transparently.
+
+## Register an MCP with `addMCP`
+
+Use `addMCP` to declare an MCP schema and make it available system-wide. The function accepts an `IMCPSchema` object and returns the `mcpName` string.
+
+```typescript
+import { addMCP } from "agent-swarm-kit";
+
+const TRADING_SIGNALS_MCP = addMCP({
+  mcpName: "trading-signals-mcp",
+  docDescription: "Provides real-time crypto technical analysis via Binance.",
+
+  // Returns the list of tools available for this client session
+  listTools: async (clientId) => {
+    return [
+      {
+        name: "get_rsi",
+        description: "Fetch the current RSI value for a symbol.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            symbol: { type: "string", description: "Trading pair, e.g. BTCUSDT" },
+            interval: { type: "string", enum: ["1m", "5m", "1h"], description: "Candle interval" },
+          },
+          required: ["symbol"],
+        },
+      },
+    ];
+  },
+
+  // Invoked when the LLM calls one of the listed tools
+  callTool: async (toolName, dto) => {
+    const { params, clientId } = dto;
+    if (toolName === "get_rsi") {
+      const value = await fetchRsiFromBinance(params.symbol, params.interval);
+      return `RSI for ${params.symbol}: ${value}`;
+    }
+  },
+});
+```
+
+## `IMCPSchema` fields
+
+<ParamField path="mcpName" type="string" required>
+  Unique name used to reference this MCP in agent schemas and `MCP.update()` calls.
+</ParamField>
+
+<ParamField path="listTools" type="(clientId: string) => Promise<IMCPTool[]>" required>
+  Returns the tools this MCP exposes for the current client. Called once per client and cached; call `MCP.update()` to invalidate.
+</ParamField>
+
+<ParamField path="callTool" type="(toolName: string, dto: IMCPToolCallDto) => Promise<string | void>" required>
+  Executes the named tool. Returning a `string` automatically commits it as tool output to the agent. Returning `void` means your handler commits output manually.
+</ParamField>
+
+<ParamField path="docDescription" type="string">
+  Optional description used in auto-generated documentation.
+</ParamField>
+
+<ParamField path="callbacks" type="Partial<IMCPCallbacks>">
+  Lifecycle hooks: `onInit`, `onDispose`, `onFetch`, `onList`, `onCall`, `onUpdate`.
+</ParamField>
+
+## Attach an MCP to an agent
+
+Pass MCP names into the `mcp` array of `addAgent`. An agent can reference multiple MCPs, and their tools are merged with the agent's regular `tools` array before being sent to the LLM.
+
+```typescript
+import { addAgent } from "agent-swarm-kit";
+
+const TRADER_AGENT = addAgent({
+  agentName: "btc-trader-agent",
+  completion: "openai-completion",
+  prompt: "You are a Bitcoin trading specialist. Use the available tools to analyze the market.",
+  tools: ["place-order-tool"],   // regular TypeScript tools
+  mcp: [TRADING_SIGNALS_MCP],    // MCP-sourced tools merged alongside
+});
+```
+
+<Note>
+  MCP tool names must be globally unique within a session. If two MCPs expose a tool with the same name, the first one in the agent's `mcp` array wins.
+</Note>
+
+## How MCP tools appear to the LLM
+
+When the framework builds the tool list for a completion request it calls `listTools(clientId)` on every MCP attached to the active agent, then concatenates the results with the statically-defined tools. The LLM sees a flat list with no distinction between native and MCP tools. When it responds with a tool call, the runtime checks `hasTool(toolName, clientId)` across all MCPs in order; the first match handles the call via `callTool`.
+
+```
+LLM request
+  └── [native tools] + [MCP 1 tools] + [MCP 2 tools]
+        └── LLM picks "get_rsi"
+              └── MCP.hasTool("get_rsi") → true
+                    └── MCP.callTool("get_rsi", dto) → "RSI: 62.4"
+                          └── commitToolOutput → execute (next LLM turn)
+```
+
+## Refreshing tool lists with `MCP.update`
+
+MCP tool lists are cached per client. When the upstream server changes its available tools call `MCP.update` to flush the cache.
+
+```typescript
+import { MCP } from "agent-swarm-kit";
+
+// Refresh for every active client
+await MCP.update("trading-signals-mcp");
+
+// Refresh for one specific client only
+await MCP.update("trading-signals-mcp", clientId);
+```
+
+## Connecting to a real MCP server
+
+The `listTools` and `callTool` callbacks are plain async functions — you decide the transport. A common pattern is the official `@modelcontextprotocol/sdk` client:
+
+```typescript
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { addMCP } from "agent-swarm-kit";
+
+const transport = new StdioClientTransport({
+  command: "dotnet",
+  args: ["run", "--project", "./MyMcpServer"],
+});
+
+const mcpClient = new Client({ name: "agent-swarm-bridge", version: "1.0.0" });
+await mcpClient.connect(transport);
+
+addMCP({
+  mcpName: "csharp-tools-mcp",
+  listTools: async (_clientId) => {
+    const { tools } = await mcpClient.listTools();
+    return tools;
+  },
+  callTool: async (toolName, dto) => {
+    const result = await mcpClient.callTool({ name: toolName, arguments: dto.params ?? {} });
+    const text = result.content
+      .filter((c) => c.type === "text")
+      .map((c) => c.text)
+      .join("\n");
+    return text || undefined;
+  },
+});
+```
+
+<Tip>
+  Because `listTools` and `callTool` are callbacks, you can implement any transport: stdio (local process), HTTP/SSE, or a custom RPC layer. This means C#, Python, Go, or any language that implements the MCP spec can provide tools to your TypeScript swarm.
+</Tip>
+
+## Lifecycle callbacks
+
+Use `callbacks` to observe MCP events for logging, metrics, or custom clean-up:
+
+```typescript
+addMCP({
+  mcpName: "my-mcp",
+  listTools: async () => [],
+  callTool: async () => {},
+  callbacks: {
+    onInit: () => console.log("MCP initialized"),
+    onDispose: (clientId) => console.log(`Session ${clientId} disposed`),
+    onCall: (toolName, dto) => metrics.increment(`mcp.call.${toolName}`),
+    onUpdate: (mcpName, clientId) =>
+      console.log(`Tool list refreshed for ${mcpName} / ${clientId ?? "all"}`),
+  },
+});
+```

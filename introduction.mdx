@@ -1,0 +1,84 @@
+---
+title: "Agent Swarm Kit: multi-agent TypeScript SDK"
+description: "Agent Swarm Kit is a TypeScript library for building multi-agent AI systems with session management, RAG, MCP integration, and built-in testing support."
+keywords: ["agent swarm", "multi-agent", "typescript", "llm orchestration", "openai", "ollama"]
+---
+
+Agent Swarm Kit is a lightweight TypeScript library for building orchestrated, framework-agnostic multi-agent AI systems. You define agents with custom prompts, tools, and completions, group them into swarms, and the library handles routing, session history, message queuing, and model error recovery automatically. It works with OpenAI, Ollama, Grok, Cohere, LM Studio, HuggingFace, and any OpenAI-compatible provider.
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build a working triage swarm with navigation in under five minutes.
+  </Card>
+  <Card title="Core concepts" icon="lightbulb" href="/core-concepts">
+    Understand agents, swarms, tools, completions, sessions, and storage.
+  </Card>
+  <Card title="Agents and swarms" icon="users" href="/guides/agents-and-swarms">
+    Learn how to define multi-agent workflows and configure navigation.
+  </Card>
+  <Card title="addAgent reference" icon="code" href="/api-reference/add-agent">
+    Full API reference for registering agents with the library.
+  </Card>
+</CardGroup>
+
+## What problem it solves
+
+Building multi-agent AI systems from scratch requires solving several non-trivial problems: routing messages to the right agent, maintaining per-client conversation history across agent switches, recovering from invalid model outputs, and managing session lifecycle (creation, queuing, disposal). Agent Swarm Kit handles all of this so you can focus on your domain logic.
+
+The library uses a **fractal star architecture** with a supervisor. A triage agent at the top level routes incoming messages to specialized sub-agents (sales, refund, analytics, etc.). Each sub-agent can itself have its own sub-agents and tools, forming recursive star-shaped clusters. This structure gives you centralized coordination at the top while allowing local autonomy deeper in the tree — without the unpredictable connection graphs of dynamic architectures or the bottleneck of a flat star.
+
+## Key capabilities
+
+<CardGroup cols={3}>
+  <Card title="LLM-agnostic" icon="brain">
+    Use OpenAI, Ollama, Grok, Cohere, LM Studio, or a mock. Swap providers without changing agent logic.
+  </Card>
+  <Card title="Session management" icon="rotate">
+    Per-client sessions with message queuing, 25-message rotating history, and automatic disposal.
+  </Card>
+  <Card title="Agent orchestration" icon="sitemap">
+    Route between agents with a single tool call. Navigate triage → sales → refund without manual state management.
+  </Card>
+  <Card title="Vector storage & RAG" icon="database">
+    Built-in embedding support for similarity search and retrieval-augmented generation with any vector model.
+  </Card>
+  <Card title="MCP integration" icon="plug">
+    Connect agents to remote Model Context Protocol servers — use external tools written in any language.
+  </Card>
+  <Card title="Built-in testing" icon="vial">
+    Override agents, tools, completions, and storage in unit tests without running a live LLM.
+  </Card>
+</CardGroup>
+
+## How agents share history
+
+Agents within a swarm share a rotating 25-message history scoped to `assistant` and `user` roles. System prompts and tool call messages are agent-scoped — each agent sees only its own tools and system prompt. This means you can switch the active agent mid-conversation and the new agent picks up the same conversational context while using its own tools and instructions.
+
+## Dependency inversion
+
+Agents, tools, completions, and swarms are registered by string name. References between them use those string names, so each module can declare its own entities and they are resolved at runtime. This allows you to split a large swarm across many files without circular imports.
+
+```typescript
+export enum AgentName {
+  TriageAgent = "triage-agent",
+  SalesAgent  = "sales-agent",
+}
+
+export enum SwarmName {
+  MainSwarm = "main-swarm",
+}
+
+// In agents/triage.ts
+addAgent({ agentName: AgentName.TriageAgent, ... });
+
+// In swarm.ts — resolved lazily at runtime
+addSwarm({
+  swarmName: SwarmName.MainSwarm,
+  agentList:    [AgentName.TriageAgent, AgentName.SalesAgent],
+  defaultAgent:  AgentName.TriageAgent,
+});
+```
+
+<Tip>
+  The library includes a unit testing framework with `overrideAgent`, `overrideTool`, and `overrideCompletion` functions so you can validate agent behaviour in CI without calling a real LLM.
+</Tip>

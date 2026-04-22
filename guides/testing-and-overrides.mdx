@@ -1,0 +1,331 @@
+---
+title: "Test agents with override functions"
+description: "Use override functions inside a scope() context to mock LLM completions, stub tools, and swap agent configs without touching your production schemas."
+keywords: ["testing", "overrideAgent", "overrideCompletion", "overrideTool", "scope", "unit tests"]
+---
+
+Agent Swarm Kit ships a testing framework built on top of two primitives: **override functions** that mutate registered schemas in place, and **`scope()`** that isolates those mutations inside a bounded context so they never leak into production state. Together they let you mock the LLM, stub tool implementations, and substitute full agent configurations — all within a normal Jest, Vitest, or Bun test file.
+
+## How overrides work
+
+Every `override*` function calls the underlying schema service's `.override()` method, which deep-merges the partial schema you supply on top of the existing registration. Because each override runs inside a `scope()` context, the schema registry is forked at the start of the test and discarded at the end, leaving the original schemas untouched.
+
+```
+scope(() => {
+  overrideCompletion({ completionName: "gpt4", getCompletion: mockFn })
+  overrideTool({ toolName: "place-order", call: stubFn })
+  // ... run your test
+})
+// original schemas fully restored here
+```
+
+## `overrideAgent`
+
+Replace any field on an agent schema for a test. Only `agentName` is required; every other field is optional.
+
+```typescript
+import { overrideAgent } from "agent-swarm-kit";
+
+await overrideAgent({
+  agentName: "btc-trader-agent",
+  prompt: "You are a test agent. Always call the place-order tool.",
+  tools: ["place-order-tool"],
+  mcp: [],
+});
+```
+
+## `overrideCompletion`
+
+Swap the `getCompletion` function to return deterministic, pre-scripted responses without calling a real LLM. This is the most commonly used override in unit tests.
+
+```typescript
+import { overrideCompletion } from "agent-swarm-kit";
+
+await overrideCompletion({
+  completionName: "openai-completion",
+  getCompletion: async ({ messages }) => ({
+    role: "assistant",
+    content: null,
+    tool_calls: [
+      {
+        id: "call_001",
+        type: "function",
+        function: {
+          name: "place-order-tool",
+          arguments: JSON.stringify({ symbol: "BTCUSDT", side: "BUY", qty: 0.01 }),
+        },
+      },
+    ],
+  }),
+});
+```
+
+<Tip>
+  Mock completions let you verify that your tool call logic runs correctly without spending API credits or waiting for a real LLM.
+</Tip>
+
+## `overrideTool`
+
+Stub a tool's `call` function to record invocations or return fixed outputs.
+
+```typescript
+import { overrideTool } from "agent-swarm-kit";
+
+const calls: unknown[] = [];
+
+await overrideTool({
+  toolName: "place-order-tool",
+  call: async ({ params, clientId }) => {
+    calls.push({ params, clientId });
+    await commitToolOutput("stub-id", "Order placed (stub)", clientId, "btc-trader-agent");
+  },
+});
+```
+
+## All available overrides
+
+<AccordionGroup>
+  <Accordion title="overrideStorage / overrideState">
+    Replace the `getData` / `getState` callbacks to inject pre-seeded data into storage and state schemas.
+
+    ```typescript
+    import { overrideStorage, overrideState } from "agent-swarm-kit";
+
+    await overrideStorage({
+      storageName: "order-storage",
+      getData: async () => [
+        { id: 1, coin: "BTC", price: 60000, quantity: 0.5, type: "buy" },
+      ],
+    });
+
+    await overrideState({
+      stateName: "portfolio-state",
+      getState: async () => ({ balance: 1000, positions: [] }),
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="overridePolicy">
+    Swap policy validation so banned-client logic can be tested in isolation.
+
+    ```typescript
+    import { overridePolicy } from "agent-swarm-kit";
+
+    await overridePolicy({
+      policyName: "content-policy",
+      validateInput: async () => false, // ban every input
+      getBanMessage: async () => "Test ban message",
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="overrideSwarm">
+    Change the default agent or agent list for a swarm in tests.
+
+    ```typescript
+    import { overrideSwarm } from "agent-swarm-kit";
+
+    await overrideSwarm({
+      swarmName: "trading-swarm",
+      defaultAgent: "btc-trader-agent",
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="overrideMCP / overrideEmbeding">
+    Provide stub `listTools` / `callTool` for MCPs or mock embedding functions.
+
+    ```typescript
+    import { overrideMCP, overrideEmbeding } from "agent-swarm-kit";
+
+    await overrideMCP({
+      mcpName: "trading-signals-mcp",
+      listTools: async () => [],
+      callTool: async () => "stub result",
+    });
+
+    await overrideEmbeding({
+      embeddingName: "nomic-embedding",
+      createEmbedding: async () => new Array(768).fill(0),
+      calculateSimilarity: async () => 1,
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="overrideCompute / overridePipeline / overrideOutline / overrideAdvisor">
+    Stub compute functions, pipelines, outline schemas, and advisor agents.
+
+    ```typescript
+    import { overrideCompute, overridePipeline } from "agent-swarm-kit";
+
+    await overrideCompute({
+      computeName: "price-calculator",
+      getComputeData: async () => ({ price: 60000, quantity: 0.01 }),
+    });
+
+    await overridePipeline({
+      pipelineName: "trading-pipeline",
+      execute: async (clientId) => console.log("Pipeline stub", clientId),
+    });
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## `scope()` for test isolation
+
+`scope()` forks the entire schema registry for the duration of its callback. Any override called inside the scope only affects that fork — the global registry is never touched.
+
+```typescript
+import { scope, overrideCompletion, overrideTool } from "agent-swarm-kit";
+
+await scope(async () => {
+  // These overrides live only inside this scope
+  await overrideCompletion({ completionName: "openai-completion", getCompletion: mockFn });
+  await overrideTool({ toolName: "place-order-tool", call: stubFn });
+
+  // ... run session / complete / etc.
+});
+
+// Schema registry is back to original here
+```
+
+You can also pass pre-built registries into `scope` to share test fixtures across multiple scopes:
+
+```typescript
+await scope(async () => {
+  // custom registry only for this scope
+}, {
+  toolSchemaService: mySharedToolRegistry,
+});
+```
+
+## Complete test example
+
+The following pattern mirrors the test cases covered by the framework's own test suite (see `TEST.md`). It mocks the LLM to return a specific tool call and asserts that the stub was invoked correctly.
+
+```typescript
+import { describe, it, expect, vi } from "vitest";
+import {
+  addAgent, addCompletion, addSwarm, addTool,
+  overrideAgent, overrideCompletion, overrideTool,
+  scope, session,
+} from "agent-swarm-kit";
+
+// ─── Setup (runs once at module level) ───────────────────────────────────────
+
+addCompletion({ completionName: "test-completion", getCompletion: async () => ({ role: "assistant", content: "hi" }) });
+
+addTool({
+  toolName: "navigate-tool",
+  type: "function",
+  call: async () => {},
+  function: {
+    name: "navigate-tool",
+    description: "Navigate to agent",
+    parameters: { type: "object", properties: { to: { type: "string" } }, required: ["to"] },
+  },
+});
+
+addAgent({ agentName: "triage-agent", completion: "test-completion", prompt: "Triage.", tools: ["navigate-tool"] });
+addAgent({ agentName: "sales-agent",  completion: "test-completion", prompt: "Sales.",  tools: [] });
+
+addSwarm({
+  swarmName: "test-swarm",
+  agentList: ["triage-agent", "sales-agent"],
+  defaultAgent: "triage-agent",
+});
+
+// ─── Test ─────────────────────────────────────────────────────────────────────
+
+describe("navigation", () => {
+  it("navigates to sales agent on request", async () => {
+    const toolSpy = vi.fn();
+
+    await scope(async () => {
+      // Mock the LLM to immediately call navigate-tool
+      await overrideCompletion({
+        completionName: "test-completion",
+        getCompletion: async () => ({
+          role: "assistant",
+          content: null,
+          tool_calls: [{
+            id: "call_1",
+            type: "function",
+            function: { name: "navigate-tool", arguments: JSON.stringify({ to: "sales-agent" }) },
+          }],
+        }),
+      });
+
+      // Stub the tool to capture arguments
+      await overrideTool({
+        toolName: "navigate-tool",
+        call: toolSpy,
+      });
+
+      const { complete, dispose } = session("test-client", "test-swarm");
+      await complete("I want to buy something");
+      await dispose();
+    });
+
+    expect(toolSpy).toHaveBeenCalledOnce();
+    expect(toolSpy.mock.calls[0][0].params.to).toBe("sales-agent");
+  });
+});
+```
+
+<Note>
+  The test suite in `TEST.md` covers 25 scenarios including validation, model recovery, deadlock prevention, navigation, and connection disposal. Use those as a reference for edge cases you should cover in your own tests.
+</Note>
+
+---
+
+## `addAdvisor` and `ask`
+
+Agent Swarm Kit includes an **Advisor** primitive for lightweight, non-swarm AI calls. An advisor wraps a simple `getChat` async function and is invoked via the `ask()` function from within tools or application code.
+
+Use advisors when you need a quick LLM call that is independent of the main session — for example, classifying sentiment, summarising a document, or generating a one-off label without going through a full agent+swarm+session lifecycle.
+
+```typescript
+import { addAdvisor, ask } from "agent-swarm-kit";
+
+addAdvisor({
+  advisorName: "sentiment-advisor",
+  getChat: async (message: string) => {
+    // Can be any LLM call, external API, or deterministic function
+    const response = await openai.chat.completions.create({
+      model: "gpt-4o-mini",
+      messages: [
+        { role: "system", content: "Classify the sentiment as positive, negative, or neutral." },
+        { role: "user", content: message },
+      ],
+    });
+    return response.choices[0].message.content ?? "neutral";
+  },
+  callbacks: {
+    onChat: (message) => console.log("Advisor received:", message),
+    onResult: (resultId, result) => console.log("Advisor result:", resultId, result),
+  },
+});
+
+// Call the advisor from anywhere — including inside a tool
+const sentiment = await ask("I love this product!", "sentiment-advisor");
+console.log(sentiment); // "positive"
+```
+
+`addAdvisor` takes an `IAdvisorSchema` with:
+- `advisorName` (required) — unique name
+- `getChat(message: T): Promise<string>` (required) — the function that produces a response
+- `callbacks` (optional) — `onChat` and `onResult` hooks
+
+`ask(message, advisorName)` validates the advisor is registered, calls `getChat`, fires callbacks, and returns the result string.
+
+To stub an advisor in tests, use `overrideAdvisor`:
+
+```typescript
+import { overrideAdvisor } from "agent-swarm-kit";
+
+await overrideAdvisor({
+  advisorName: "sentiment-advisor",
+  getChat: async () => "positive", // Always return positive in tests
+});
+```

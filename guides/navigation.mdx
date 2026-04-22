@@ -1,0 +1,298 @@
+---
+title: "Navigate between agents in a swarm"
+description: "Use changeToAgent, changeToPrevAgent, and changeToDefaultAgent to route clients through a triage, sales, and refund agent hierarchy at runtime."
+---
+
+Agent Swarm Kit maintains a navigation stack for each client session. When a tool call decides that a different agent should handle the next message, it switches the active agent by pushing to or popping from that stack. The new agent takes over immediately — subsequent calls to `complete` or `sendMessage` are routed to it. Navigation functions are designed to be called from inside tool implementations, where the agent itself decides to hand off the conversation.
+
+The typical pattern is a **triage → specialist** flow. A triage agent classifies the user's intent and calls a navigation tool. That tool switches the active agent, then optionally calls `execute` so the specialist agent picks up the conversation without requiring another user message.
+
+```typescript
+import {
+  addAgent,
+  addSwarm,
+  addTool,
+  changeToAgent,
+  execute,
+  commitToolOutput,
+  session,
+} from "agent-swarm-kit";
+
+const NAVIGATE_TOOL = addTool({
+  toolName: "navigate-tool",
+  call: async ({ toolId, clientId, agentName, params }) => {
+    await commitToolOutput(toolId, `Switching to ${params.to}`, clientId, agentName);
+    await changeToAgent(params.to, clientId);
+    await execute("Navigation complete. Notify the user", clientId);
+  },
+  function: {
+    name: "navigate-tool",
+    description: "The tool for navigation",
+    parameters: {
+      type: "object",
+      properties: {
+        to: { type: "string", description: "The target agent for navigation" },
+      },
+      required: ["to"],
+    },
+  },
+});
+
+const TRIAGE_AGENT = addAgent({
+  agentName: "triage-agent",
+  completion: MOCK_COMPLETION,
+  prompt: "Triage the user's request and call navigate-tool to transfer to the right agent. Available: sales-agent, refund-agent.",
+  tools: [NAVIGATE_TOOL],
+});
+
+const SALES_AGENT = addAgent({
+  agentName: "sales-agent",
+  completion: MOCK_COMPLETION,
+  prompt: "You handle all actions related to placing purchase orders.",
+  tools: [NAVIGATE_TOOL],
+});
+
+const REFUND_AGENT = addAgent({
+  agentName: "refund-agent",
+  completion: MOCK_COMPLETION,
+  prompt: "You handle all actions related to refunds after a return is processed.",
+  tools: [NAVIGATE_TOOL],
+});
+
+const TEST_SWARM = addSwarm({
+  agentList: [TRIAGE_AGENT, SALES_AGENT, REFUND_AGENT],
+  defaultAgent: TRIAGE_AGENT,
+  swarmName: "navigation-swarm",
+});
+```
+
+## Navigation functions
+
+### changeToAgent
+
+`changeToAgent(agentName, clientId)` switches the active agent for a client to the specified agent. It validates that the target agent is a declared dependency of the current agent before switching, logs a warning if not, and skips silently if the target would create a circular route.
+
+```typescript
+await changeToAgent("sales-agent", clientId);
+```
+
+<ParamField path="agentName" type="AgentName" required>
+  The name of the agent to switch to. Must be in the swarm's `agentList`.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The client session to navigate. The session must be active.
+</ParamField>
+
+**Returns** `true` if the navigation succeeded, `false` if it was skipped (circular route detected or agent not in swarm).
+
+### changeToPrevAgent
+
+`changeToPrevAgent(clientId)` pops the navigation stack and returns to the previously active agent. If the stack is empty — meaning the client is already at the entry point — it falls back to the swarm's `defaultAgent`.
+
+```typescript
+// Inside a "go back" tool:
+await changeToPrevAgent(clientId);
+```
+
+<ParamField path="clientId" type="string" required>
+  The client session to navigate back in.
+</ParamField>
+
+Use this when a specialist agent finishes its task and wants to hand control back to whoever called it, without hardcoding the caller's name.
+
+### changeToDefaultAgent
+
+`changeToDefaultAgent(clientId)` resets navigation to the swarm's `defaultAgent` as defined in `addSwarm`. It does not pop the stack step by step — it jumps directly to the default, clearing any intermediate state.
+
+```typescript
+// After an unrecoverable error or explicit reset:
+await changeToDefaultAgent(clientId);
+```
+
+<ParamField path="clientId" type="string" required>
+  The client session to reset.
+</ParamField>
+
+This is useful in error-recovery flows. For example, if an agent detects a coin mismatch in a trading tool, it can flush history, jump back to triage, and re-run the last message:
+
+```typescript
+addTool({
+  toolName: "CalculateAverageCoinPriceTool",
+  call: async ({ toolId, agentName, clientId, params }) => {
+    if (coin !== params.coin) {
+      const lastMessage = await getLastUserMessage(clientId);
+      await commitFlush(clientId, agentName);
+      await changeToAgent(AgentName.TriageAgent, clientId);
+      await executeForce(lastMessage, clientId);
+      return;
+    }
+    const averageCost = calculateAverageCost(orderList);
+    await commitToolOutput(toolId, `Average cost for ${coin}: ${averageCost} USD`, clientId, agentName);
+  },
+});
+```
+
+## Querying navigation state
+
+### getAgentName
+
+`getAgentName(clientId)` returns the name of the agent currently active for a given client. Call it to display the active agent in a UI, or to branch logic based on which agent is responding.
+
+```typescript
+import { getAgentName } from "agent-swarm-kit";
+
+const agentName = await getAgentName(clientId);
+console.log(agentName); // "sales-agent"
+```
+
+<ParamField path="clientId" type="string" required>
+  The client session to query. The session must be active.
+</ParamField>
+
+## Navigation helper aliases
+
+Rather than implementing navigation tools from scratch every time, Agent Swarm Kit provides two helper functions that create ready-to-use navigation tools in a single call.
+
+### addAgentNavigation
+
+Creates and registers a tool that navigates to a specific named agent when the LLM calls it. Use this when you want a dedicated per-destination tool (e.g., one tool per specialist agent).
+
+```typescript
+import { addAgentNavigation } from "agent-swarm-kit";
+
+const NAVIGATE_TO_SALES = addAgentNavigation({
+  toolName: "navigate_to_sales",
+  description: "Transfer the user to the sales agent for purchase-related questions.",
+  navigateTo: "sales-agent",
+});
+
+// Attach to any agent's tools list
+addAgent({
+  agentName: "triage-agent",
+  completion: COMPLETION,
+  prompt: "Route users to the right specialist.",
+  tools: [NAVIGATE_TO_SALES],
+});
+```
+
+Parameters: `toolName`, `description`, `navigateTo` (the target agent name), optional `docNote` and `isAvailable`.
+
+### addTriageNavigation
+
+Creates and registers a tool that always navigates back to the **triage agent** (the swarm's entry point). Use this on specialist agents to give them a one-click way to return control to the triage layer.
+
+```typescript
+import { addTriageNavigation } from "agent-swarm-kit";
+
+const RETURN_TO_TRIAGE = addTriageNavigation({
+  toolName: "return_to_triage",
+  description: "Return the user to the triage agent.",
+});
+
+addAgent({
+  agentName: "sales-agent",
+  completion: COMPLETION,
+  prompt: "Handle sales. Call return_to_triage when done.",
+  tools: [RETURN_TO_TRIAGE],
+});
+```
+
+Parameters: `toolName`, `description`, optional `docNote` and `isAvailable`.
+
+---
+
+## Navigation stack behavior
+
+Each `changeToAgent` call pushes the target onto the client's navigation stack. `changeToPrevAgent` pops from that stack. `changeToDefaultAgent` bypasses the stack entirely and jumps to the swarm's default.
+
+The navigation service guards against circular routes: if following a `changeToAgent` call would revisit an agent already present in the current navigation chain, the call is skipped and a warning is logged.
+
+<Note>
+  Navigation changes take effect immediately. Any `execute` or `complete` call made after `changeToAgent` will be handled by the new agent.
+</Note>
+
+<Tip>
+  Give every agent access to the navigation tool so users can ask to be transferred back at any point in the conversation.
+</Tip>
+
+## Full triage routing example
+
+The following illustrates a triage → sales → refund swarm with navigation in both directions:
+
+```typescript
+import {
+  addAgent, addSwarm, addTool,
+  changeToAgent, changeToPrevAgent,
+  commitToolOutput, execute, session,
+} from "agent-swarm-kit";
+
+const NAVIGATE_TO_SALES = addTool({
+  toolName: "navigate_to_sales_tool",
+  call: async ({ toolId, clientId, agentName }) => {
+    await commitToolOutput(toolId, "Switching to Sales Agent", clientId, agentName);
+    await changeToAgent("sales-agent", clientId);
+    await execute("Continue conversation with user", clientId);
+  },
+  function: {
+    name: "navigate_to_sales_tool",
+    description: "Transfer the user to the sales agent",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+});
+
+const NAVIGATE_TO_REFUND = addTool({
+  toolName: "navigate_to_refund_tool",
+  call: async ({ toolId, clientId, agentName }) => {
+    await commitToolOutput(toolId, "Switching to Refund Agent", clientId, agentName);
+    await changeToAgent("refund-agent", clientId);
+    await execute("Continue conversation with user", clientId);
+  },
+  function: {
+    name: "navigate_to_refund_tool",
+    description: "Transfer the user to the refund agent",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+});
+
+const GO_BACK = addTool({
+  toolName: "go_back_tool",
+  call: async ({ toolId, clientId, agentName }) => {
+    await commitToolOutput(toolId, "Returning to previous agent", clientId, agentName);
+    await changeToPrevAgent(clientId);
+    await execute("Continue conversation with user", clientId);
+  },
+  function: {
+    name: "go_back_tool",
+    description: "Return to the previous agent",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+});
+
+const TRIAGE_AGENT = addAgent({
+  agentName: "triage-agent",
+  completion: COMPLETION,
+  prompt: "Route users to sales or refund agents based on their request.",
+  tools: [NAVIGATE_TO_SALES, NAVIGATE_TO_REFUND],
+});
+
+const SALES_AGENT = addAgent({
+  agentName: "sales-agent",
+  completion: COMPLETION,
+  prompt: "Handle purchase orders. Use go_back_tool when done.",
+  tools: [GO_BACK],
+});
+
+const REFUND_AGENT = addAgent({
+  agentName: "refund-agent",
+  completion: COMPLETION,
+  prompt: "Handle refunds. Use go_back_tool when done.",
+  tools: [GO_BACK],
+});
+
+const SWARM = addSwarm({
+  swarmName: "triage-swarm",
+  agentList: [TRIAGE_AGENT, SALES_AGENT, REFUND_AGENT],
+  defaultAgent: TRIAGE_AGENT,
+});
+```

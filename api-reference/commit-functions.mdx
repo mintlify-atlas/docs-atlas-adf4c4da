@@ -1,0 +1,311 @@
+---
+title: "Commit functions: write to agent history"
+description: "Write tool outputs, user messages, system prompts, assistant turns, and control signals directly to the active agent's conversation history."
+---
+
+Commit functions let you write specific message types directly into an agent's history without running a full LLM cycle. They are primarily used inside tool calls to record results, inject context, and control the agent's execution flow.
+
+All commit functions share the same guard: if the active agent has changed since the tool was invoked, the call is silently skipped. Each function also has a `Force` variant that bypasses this guard.
+
+---
+
+## commitToolOutput
+
+Records the result of a tool call in the agent's history. Call this inside every tool's `call` handler before triggering the agent's next response with [`execute`](/api-reference/execute).
+
+```typescript
+function commitToolOutput(
+  toolId: string,
+  content: string,
+  clientId: string,
+  agentName: AgentName
+): Promise<void>
+```
+
+<ParamField path="toolId" type="string" required>
+  The tool call ID provided by the framework in the tool's `call` handler (`params.toolId`). Must match the ID the model used when it invoked the tool.
+</ParamField>
+
+<ParamField path="content" type="string" required>
+  The result to record. This string becomes the tool message in the conversation history.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent that called the tool. Skipped if the active agent has changed.
+</ParamField>
+
+**Force variant:** `commitToolOutputForce(toolId, content, clientId)` — skips the agent-change check.
+
+### Example
+
+```typescript
+import { addTool, commitToolOutput, execute } from "agent-swarm-kit";
+
+addTool({
+  toolName: "fetch-ema-signals",
+  call: async ({ toolId, clientId, agentName, isLast }) => {
+    const content = await generateShortRangeReport();
+    await commitToolOutput(toolId, content, clientId, agentName);
+    if (isLast) {
+      await execute("", clientId, agentName);
+    }
+  },
+  // ...
+});
+```
+
+---
+
+## commitUserMessage
+
+Writes a user-role message to the agent's history without triggering a response. Useful for injecting context or pre-loading messages in scheduled sessions.
+
+```typescript
+function commitUserMessage<Payload extends object = object>(
+  content: string,
+  mode: ExecutionMode,
+  clientId: string,
+  agentName: string,
+  payload?: Payload
+): Promise<void>
+```
+
+<ParamField path="content" type="string" required>
+  The message text to record.
+</ParamField>
+
+<ParamField path="mode" type="ExecutionMode" required>
+  Execution mode, typically `"user"` for messages originating from the end user.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="string" required>
+  The agent whose history receives the message.
+</ParamField>
+
+<ParamField path="payload" type="Payload">
+  Optional typed payload carried alongside the message in the payload context.
+</ParamField>
+
+---
+
+## commitAssistantMessage
+
+Writes an assistant-role message to the agent's history without running inference. Use this to seed the history with a predefined response or to replay prior outputs.
+
+```typescript
+function commitAssistantMessage(
+  content: string,
+  clientId: string,
+  agentName: string
+): Promise<void>
+```
+
+<ParamField path="content" type="string" required>
+  The assistant message text.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="string" required>
+  The agent whose history receives the message.
+</ParamField>
+
+**Force variant:** `commitAssistantMessageForce(content, clientId)` — no agent-change guard.
+
+---
+
+## commitSystemMessage
+
+Injects a system-role message into the agent's history mid-conversation. Useful for dynamically supplementing the agent's instructions — for example, suppressing recursive tool calls after a successful search.
+
+```typescript
+function commitSystemMessage(
+  content: string,
+  clientId: string,
+  agentName: string
+): Promise<void>
+```
+
+<ParamField path="content" type="string" required>
+  The system instruction to inject.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="string" required>
+  The agent whose history receives the message.
+</ParamField>
+
+**Force variant:** `commitSystemMessageForce(content, clientId)` — no agent-change guard.
+
+### Example — suppress recursive tool calls
+
+```typescript
+import { commitSystemMessage } from "agent-swarm-kit";
+
+// After a successful storage search, stop the agent from searching again
+await commitSystemMessage(
+  "You have already retrieved the search results. Do not call the search tool again.",
+  clientId,
+  agentName
+);
+```
+
+---
+
+## commitDeveloperMessage
+
+Like `commitSystemMessage` but uses the `developer` role, intended for instructions that come from the developer or framework rather than the end user or system configuration.
+
+```typescript
+function commitDeveloperMessage(
+  content: string,
+  clientId: string,
+  agentName: string
+): Promise<void>
+```
+
+<ParamField path="content" type="string" required>
+  The developer instruction to inject.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="string" required>
+  The agent whose history receives the message.
+</ParamField>
+
+**Force variant:** `commitDeveloperMessageForce(content, clientId)` — no agent-change guard.
+
+---
+
+## commitToolRequest
+
+Directly commits one or more tool-call requests into the agent's history, as if the model had generated them. Useful for replaying or injecting synthetic tool invocations.
+
+```typescript
+function commitToolRequest(
+  request: IToolRequest | IToolRequest[],
+  clientId: string,
+  agentName: string
+): Promise<string[]>
+```
+
+<ParamField path="request" type="IToolRequest | IToolRequest[]" required>
+  A single tool request object or an array of them. Each `IToolRequest` includes the tool name, call ID, and arguments.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="string" required>
+  The agent whose history receives the requests.
+</ParamField>
+
+<ResponseField name="result" type="Promise<string[]>">
+  An array of tool call IDs corresponding to each committed request.
+</ResponseField>
+
+**Force variant:** `commitToolRequestForce(request, clientId)` — no agent-change guard.
+
+---
+
+## commitFlush
+
+Clears the agent's entire conversation history. After `commitFlush` the agent starts its next completion with a clean slate (the system prompt is still applied).
+
+```typescript
+function commitFlush(
+  clientId: string,
+  agentName: string
+): Promise<void>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="string" required>
+  The agent whose history is cleared.
+</ParamField>
+
+**Force variant:** `commitFlushForce(clientId)` — no agent-change guard.
+
+---
+
+## commitStopTools
+
+Signals the agent to stop executing tools after the current tool completes. The next call to `execute` will produce a plain text response instead of attempting another tool call.
+
+```typescript
+function commitStopTools(
+  clientId: string,
+  agentName: string
+): Promise<void>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="string" required>
+  The agent to signal.
+</ParamField>
+
+**Force variant:** `commitStopToolsForce(clientId)` — no agent-change guard.
+
+---
+
+## cancelOutput
+
+Cancels the currently awaited model output by emitting an empty string. Use this when you want to abort an in-progress agent response.
+
+```typescript
+function cancelOutput(
+  clientId: string,
+  agentName: string
+): Promise<void>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="string" required>
+  The agent whose output should be cancelled.
+</ParamField>
+
+**Force variant:** `cancelOutputForce(clientId)` — no agent-change guard.
+
+---
+
+## Force variants summary
+
+Every commit function ships with a `Force` variant that omits the active-agent check. Use Force variants when calling from outside a tool context or when you know the agent may have changed.
+
+| Standard | Force variant |
+|---|---|
+| `commitToolOutput(toolId, content, clientId, agentName)` | `commitToolOutputForce(toolId, content, clientId)` |
+| `commitUserMessage(content, mode, clientId, agentName)` | `commitUserMessageForce(content, mode, clientId)` |
+| `commitAssistantMessage(content, clientId, agentName)` | `commitAssistantMessageForce(content, clientId)` |
+| `commitSystemMessage(content, clientId, agentName)` | `commitSystemMessageForce(content, clientId)` |
+| `commitDeveloperMessage(content, clientId, agentName)` | `commitDeveloperMessageForce(content, clientId)` |
+| `commitToolRequest(request, clientId, agentName)` | `commitToolRequestForce(request, clientId)` |
+| `commitFlush(clientId, agentName)` | `commitFlushForce(clientId)` |
+| `commitStopTools(clientId, agentName)` | `commitStopToolsForce(clientId)` |
+| `cancelOutput(clientId, agentName)` | `cancelOutputForce(clientId)` |

@@ -1,0 +1,216 @@
+---
+title: "Build and register tools for agents"
+description: "Create tools with typed parameters, validation, lifecycle callbacks, and dynamic function definitions so agents can take actions beyond text generation."
+keywords: ["tools", "addTool", "IAgentTool", "commitToolOutput", "changeToAgent", "execute", "emit", "isLast"]
+---
+
+Tools extend what an agent can do beyond generating text. When the LLM decides to call a tool, Agent Swarm Kit invokes your `call` function with the parsed parameters, executes any registered callbacks, and commits the result to the conversation history. You can perform any async work inside a tool — database queries, API calls, agent navigation, or direct messages to the user.
+
+## Registering a tool
+
+Call `addTool` with an `IAgentTool` object. The return value is the tool name, which you pass to `addAgent`'s `tools` array.
+
+```typescript
+import { addTool, commitToolOutput, changeToAgent, execute } from "agent-swarm-kit";
+
+const NAVIGATE_TOOL = addTool({
+  toolName: "navigate-tool",
+  type: "function",
+  call: async ({ toolId, clientId, agentName, params }) => {
+    await commitToolOutput(toolId, `Navigating to ${params.to}`, clientId, agentName);
+    await changeToAgent(params.to as string, clientId);
+    await execute("Navigation complete. Notify the user", clientId, agentName);
+  },
+  validate: async () => true,
+  function: {
+    name: "navigate-tool",
+    description: "Transfer the conversation to a different agent",
+    parameters: {
+      type: "object",
+      properties: {
+        to: {
+          type: "string",
+          description: "The target agent name",
+        },
+      },
+      required: ["to"],
+    },
+  },
+});
+```
+
+## IAgentTool interface
+
+<ParamField path="toolName" type="string" required>
+  Unique name for the tool. Pass this value to `addAgent`'s `tools` array.
+</ParamField>
+
+<ParamField path="type" type='"function"' required>
+  Must be `"function"`. This mirrors the OpenAI tool type field.
+</ParamField>
+
+<ParamField path="function" type="ITool['function'] | (clientId, agentName) => ITool['function'] | Promise<ITool['function']>">
+  The JSON schema definition shown to the LLM: `name`, `description`, and `parameters`. Can be a static object or a factory function that receives `clientId` and `agentName`, letting you customise the description per agent or inject context-specific parameter options.
+</ParamField>
+
+<ParamField path="call" type="(dto) => Promise<void>" required>
+  The function executed when the LLM invokes this tool. Receives a `dto` object with:
+  - `toolId` — unique identifier for this invocation, required by `commitToolOutput`
+  - `clientId` — identifies the client session
+  - `agentName` — the agent that requested the call
+  - `toolName` — name of this tool
+  - `params` — typed parameter object from the LLM
+  - `toolCalls` — full list of tool calls in the current batch
+  - `abortSignal` — signal fired if the session is disposed mid-execution
+  - `callReason` — string describing why the tool was called
+  - `isLast` — `true` if this is the last tool call in the current batch
+</ParamField>
+
+<ParamField path="validate" type="(dto) => boolean | Promise<boolean>">
+  Called before `call`. Return `false` to skip execution. The `dto` contains `clientId`, `agentName`, `toolCalls`, and `params`. Use this for parameter sanity checks that don't need to run inside the main call.
+</ParamField>
+
+<ParamField path="isAvailable" type="(clientId, agentName, toolName) => boolean | Promise<boolean>">
+  Called by the framework before each completion cycle to determine whether the tool should appear in the tools list sent to the LLM. Return `false` to hide the tool dynamically — useful for showing a "checkout" tool only after items are in the cart.
+</ParamField>
+
+<ParamField path="callbacks" type="Partial<IAgentToolCallbacks>">
+  Lifecycle hooks specific to this tool. See [Tool lifecycle callbacks](#tool-lifecycle-callbacks).
+</ParamField>
+
+## Functions inside a tool call
+
+These are the four functions you will use most often inside `call`:
+
+### commitToolOutput
+
+Writes the tool's result into the conversation history so the LLM can see it in the next turn.
+
+```typescript
+await commitToolOutput(toolId, "Order #12345 has been placed.", clientId, agentName);
+```
+
+Always call this. Skipping it leaves a dangling tool call in history, which will confuse the LLM.
+
+### changeToAgent
+
+Switches the active agent for the session. The session routes the next message (or the one triggered by `execute`) to the new agent.
+
+```typescript
+await changeToAgent("sales-agent", clientId);
+```
+
+### execute
+
+Triggers another LLM completion cycle for the current agent. Use it after a tool call to let the agent produce a follow-up response.
+
+```typescript
+await execute("Confirm the buy order details with the user", clientId, agentName);
+```
+
+### emit
+
+Sends a direct message to the client outside the normal completion flow. Useful for notifications that don't need LLM involvement.
+
+```typescript
+await emit("Your order has been shipped!", clientId, agentName);
+```
+
+## The isLast flag
+
+When the LLM requests multiple tools in parallel, Agent Swarm Kit calls each `call` function in sequence. The `isLast` flag is `true` only on the last tool in the batch. Use it to trigger `execute` exactly once after all tools have run, rather than once per tool:
+
+```typescript
+call: async ({ toolId, clientId, agentName, isLast }) => {
+  const content = await fetchReport();
+  await commitToolOutput(toolId, content, clientId, agentName);
+  if (isLast) {
+    await execute("", clientId, agentName);
+  }
+},
+```
+
+## Tool lifecycle callbacks
+
+The `callbacks` field accepts four hooks:
+
+<ParamField path="onBeforeCall" type="(toolId, clientId, agentName, params) => Promise<void>">
+  Fires just before `call` is invoked. Useful for logging or setting up resources.
+</ParamField>
+
+<ParamField path="onAfterCall" type="(toolId, clientId, agentName, params) => Promise<void>">
+  Fires after `call` completes (even if it throws). Useful for cleanup.
+</ParamField>
+
+<ParamField path="onValidate" type="(clientId, agentName, params) => Promise<boolean>">
+  An alternative validation hook that runs before `call`. Similar to the top-level `validate` field but defined inside `callbacks`.
+</ParamField>
+
+<ParamField path="onCallError" type="(toolId, clientId, agentName, params, error) => Promise<void>">
+  Fires when `call` throws. Useful for error logging or alerting before the framework initiates recovery.
+</ParamField>
+
+## Dynamic function definitions
+
+When the tool description needs to vary per agent (for example, a trading signal tool that names the specific coin each agent watches), return the function metadata from a factory:
+
+```typescript
+addTool({
+  toolName: "fetch-ema-signals",
+  type: "function",
+  call: async ({ toolId, clientId, agentName, isLast }) => {
+    const symbol = signalMetaService.getSymbolForAgent(agentName);
+    const content = await shortRangeMathService.generateReport(symbol);
+    await commitToolOutput(toolId, content, clientId, agentName);
+    if (isLast) {
+      await execute("", clientId, agentName);
+    }
+  },
+  function: (_, agentName) => {
+    const displayName = signalMetaService.getDisplayNameForAgent(agentName);
+    return {
+      name: "fetch-ema-signals",
+      description: `Fetch short-range EMA signals for ${displayName}.`,
+      parameters: {
+        type: "object",
+        properties: {},
+        required: [],
+      },
+    };
+  },
+});
+```
+
+The factory receives `clientId` as its first argument and `agentName` as its second. It can return a `Promise` if the description needs to be fetched asynchronously.
+
+## Navigation tool example
+
+The following is a complete navigation tool taken from the triage swarm example. It commits output, changes the active agent, and then triggers a continuation:
+
+```typescript
+import { addTool, commitToolOutput, changeToAgent, execute } from "agent-swarm-kit";
+
+addTool({
+  toolName: "navigate_to_tech_trends_tool",
+  type: "function",
+  call: async ({ toolId, clientId, agentName }) => {
+    await commitToolOutput(toolId, "Switching to Tech Trends Agent", clientId, agentName);
+    await changeToAgent("tech-trends-agent", clientId);
+    await execute("Continue conversation with user", clientId, agentName);
+  },
+  validate: async () => true,
+  function: {
+    name: "navigate_to_tech_trends_tool",
+    description: "Navigate to the Tech Trends specialist agent",
+    parameters: {
+      type: "object",
+      properties: {},
+      required: [],
+    },
+  },
+});
+```
+
+<Tip>
+  When a navigation tool calls `changeToAgent` followed by `execute`, the `execute` prompt becomes the first input to the new agent. Keep it brief and instructional so the new agent knows it just took over.
+</Tip>

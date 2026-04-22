@@ -1,0 +1,253 @@
+---
+title: "Connect LLM providers with the Adapter class"
+description: "Use the built-in Adapter class to connect OpenAI, Ollama, Grok, Cohere, LM Studio, HuggingFace, or Cortex with automatic retry and concurrency control."
+keywords: ["Adapter", "completion", "addCompletion", "OpenAI", "Ollama", "Grok", "Cohere", "LMStudio", "HuggingFace", "Cortex", "RoundRobin"]
+---
+
+Completions are the bridge between Agent Swarm Kit and your LLM provider. Each completion wraps a provider's API into a standard `getCompletion` function that the framework calls during agent execution. The built-in `Adapter` class provides ready-made adapters for the most common providers. Every adapter wraps its provider call with an execution pool (max 5 concurrent requests) and an automatic retry loop (up to 5 attempts, 5 seconds apart) so transient API errors are handled transparently.
+
+## ICompletionSchema
+
+Register a completion with `addCompletion`. The return value is the completion name, which you pass to `addAgent`'s `completion` field.
+
+<ParamField path="completionName" type="string" required>
+  Unique name for the completion. Pass this to `addAgent`'s `completion` field.
+</ParamField>
+
+<ParamField path="getCompletion" type="(args: ISwarmCompletionArgs) => Promise<ISwarmMessage>" required>
+  The function that calls the LLM. Use one of the `Adapter` methods or write your own. Receives the conversation history, active tools, agent name, client ID, and execution mode.
+</ParamField>
+
+<ParamField path="json" type="boolean">
+  When `true`, the completion is treated as a JSON-structured output (for use with outline schemas). Defaults to `false`.
+</ParamField>
+
+<ParamField path="flags" type="string[]">
+  Model-level flags prepended to the user message. For example, `["/no_think"]` suppresses chain-of-thought output on models like `lmstudio-community/Qwen3-32B-GGUF`.
+</ParamField>
+
+<ParamField path="callbacks" type="Partial<ICompletionCallbacks>">
+  Lifecycle hook `onComplete(args, output)` fired after each successful completion. Useful for logging token usage or side-effects.
+</ParamField>
+
+## Provider adapters
+
+### Retry and concurrency behaviour
+
+All adapters share the same constants:
+
+- **RETRY_COUNT = 5** — number of attempts before the error propagates
+- **RETRY_DELAY = 5 000 ms** — pause between attempts
+- **EXECPOOL_SIZE = 5** — maximum concurrent requests to the provider
+
+These are built into the adapter and require no configuration.
+
+<Tabs>
+  <Tab title="OpenAI">
+    ```typescript
+    import { addCompletion, Adapter } from "agent-swarm-kit";
+    import OpenAI from "openai";
+
+    const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+    addCompletion({
+      completionName: "openai-completion",
+      getCompletion: Adapter.fromOpenAI(openai, "gpt-4o"),
+    });
+    ```
+
+    **Signature:** `Adapter.fromOpenAI(client, model?, response_format?)`
+
+    - `client` — an `OpenAI` instance
+    - `model` — model ID, defaults to `"gpt-3.5-turbo"`
+    - `response_format` — optional `{ type: string }` object passed to the API (e.g., `{ type: "json_object" }`)
+  </Tab>
+  <Tab title="Ollama">
+    ```typescript
+    import { addCompletion, Adapter } from "agent-swarm-kit";
+    import { Ollama } from "ollama";
+
+    const ollama = new Ollama({ host: "http://localhost:11434" });
+
+    addCompletion({
+      completionName: "ollama-completion",
+      getCompletion: Adapter.fromOllama(ollama, "nemotron-mini:4b"),
+    });
+    ```
+
+    **Signature:** `Adapter.fromOllama(client, model?, tool_call_protocol?)`
+
+    - `client` — an `Ollama` instance
+    - `model` — model ID, defaults to `"nemotron-mini:4b"`
+    - `tool_call_protocol` — system prompt injected before all messages to teach the model the `<tool_call>` XML format. Defaults to the built-in `TOOL_PROTOCOL_PROMPT`. Pass `null` to disable for models with native tool support.
+  </Tab>
+  <Tab title="Grok">
+    ```typescript
+    import { addCompletion, Adapter } from "agent-swarm-kit";
+    import OpenAI from "openai";
+
+    const grok = new OpenAI({
+      apiKey: process.env.XAI_API_KEY,
+      baseURL: "https://api.x.ai/v1",
+    });
+
+    addCompletion({
+      completionName: "grok-completion",
+      getCompletion: Adapter.fromGrok(grok, "grok-3-mini"),
+    });
+    ```
+
+    **Signature:** `Adapter.fromGrok(client, model?)`
+
+    - `client` — an OpenAI-compatible client pointed at the xAI API
+    - `model` — model ID, defaults to `"grok-3-mini"`
+  </Tab>
+  <Tab title="Cohere">
+    ```typescript
+    import { addCompletion, Adapter } from "agent-swarm-kit";
+    import { CohereClientV2 } from "cohere-ai";
+
+    const cohere = new CohereClientV2({ token: process.env.COHERE_API_KEY });
+
+    addCompletion({
+      completionName: "cohere-completion",
+      getCompletion: Adapter.fromCohereClientV2(cohere, "command-r-08-2024"),
+    });
+    ```
+
+    **Signature:** `Adapter.fromCohereClientV2(client, model?)`
+
+    - `client` — a `CohereClientV2` instance
+    - `model` — model ID, defaults to `"command-r-08-2024"`
+  </Tab>
+  <Tab title="LM Studio">
+    ```typescript
+    import { addCompletion, Adapter } from "agent-swarm-kit";
+    import OpenAI from "openai";
+
+    const lmstudio = new OpenAI({
+      baseURL: "http://localhost:1234/v1",
+      apiKey: "lm-studio",
+    });
+
+    addCompletion({
+      completionName: "lmstudio-completion",
+      getCompletion: Adapter.fromLMStudio(lmstudio, "saiga_yandexgpt_8b_gguf"),
+    });
+    ```
+
+    **Signature:** `Adapter.fromLMStudio(client, model?, response_format?)`
+
+    - `client` — an OpenAI-compatible client pointed at LM Studio's local server
+    - `model` — model ID, defaults to `"saiga_yandexgpt_8b_gguf"`
+    - `response_format` — optional `{ type: string }` object
+  </Tab>
+  <Tab title="HuggingFace">
+    ```typescript
+    import { addCompletion, Adapter } from "agent-swarm-kit";
+    import { HfInference } from "@huggingface/inference";
+
+    const hf = new HfInference(process.env.HF_API_KEY);
+
+    addCompletion({
+      completionName: "hf-completion",
+      getCompletion: Adapter.fromHf(hf, "openai/gpt-oss-120b"),
+    });
+    ```
+
+    **Signature:** `Adapter.fromHf(client, model?)`
+
+    - `client` — a `HfInference` instance
+    - `model` — model ID, defaults to `"openai/gpt-oss-120b"`
+  </Tab>
+  <Tab title="Cortex">
+    ```typescript
+    import { addCompletion, Adapter } from "agent-swarm-kit";
+
+    addCompletion({
+      completionName: "cortex-completion",
+      getCompletion: Adapter.fromCortex(
+        "tripolskypetr:gemma-3-12b-it:gemma-3-12b-it-Q4_K_S.gguf",
+        "http://localhost:39281/"
+      ),
+    });
+    ```
+
+    **Signature:** `Adapter.fromCortex(model?, baseUrl?)`
+
+    - `model` — model ID, defaults to `"tripolskypetr:gemma-3-12b-it:gemma-3-12b-it-Q4_K_S.gguf"`
+    - `baseUrl` — Cortex server base URL, defaults to `"http://localhost:39281/"`
+
+    Unlike the other adapters, `fromCortex` does not require a pre-instantiated client — it communicates directly via the Cortex REST API.
+  </Tab>
+</Tabs>
+
+## Writing a custom completion
+
+If your provider is not covered by `Adapter`, implement `getCompletion` directly:
+
+```typescript
+import { addCompletion } from "agent-swarm-kit";
+import type { ISwarmCompletionArgs } from "agent-swarm-kit";
+
+addCompletion({
+  completionName: "my-provider",
+  getCompletion: async (args: ISwarmCompletionArgs) => {
+    const { messages, tools, agentName, mode } = args;
+    const response = await myProvider.chat({ messages, tools });
+    return {
+      role: "assistant",
+      content: response.text,
+      tool_calls: response.toolCalls ?? [],
+      agentName,
+      mode,
+    };
+  },
+});
+```
+
+## Token rotation with RoundRobin
+
+When you have multiple API keys for the same provider — common with free-tier accounts — use `RoundRobin.create` to distribute requests across them. This is how the `cohere-token-rotate` demo manages 10 trial tokens in parallel:
+
+```typescript
+import { addCompletion, Adapter } from "agent-swarm-kit";
+import { RoundRobin } from "agent-swarm-kit";
+import { CohereClientV2 } from "cohere-ai";
+
+const COHERE_TOKENS = [
+  process.env.COHERE_TOKEN_1!,
+  process.env.COHERE_TOKEN_2!,
+  process.env.COHERE_TOKEN_3!,
+];
+
+const getCohere = (token: string) => new CohereClientV2({ token });
+
+addCompletion({
+  completionName: "cohere-completion",
+  getCompletion: RoundRobin.create(COHERE_TOKENS, (apiKey) =>
+    Adapter.fromCohereClientV2(getCohere(apiKey), "command-r-08-2024")
+  ),
+});
+```
+
+`RoundRobin.create` takes an array of values and a factory that turns each value into a `getCompletion` function. Requests cycle through the resulting functions in order, distributing load evenly.
+
+## Multiple completions in one swarm
+
+You can register as many completions as you need. Different agents in the same swarm can use different providers — for example, a lightweight model for triage and a more capable model for specialised tasks:
+
+```typescript
+const TRIAGE_COMPLETION = addCompletion({
+  completionName: "triage-completion",
+  getCompletion: Adapter.fromOllama(ollama, "nemotron-mini:4b"),
+});
+
+const ANALYST_COMPLETION = addCompletion({
+  completionName: "analyst-completion",
+  getCompletion: Adapter.fromOpenAI(openai, "gpt-4o"),
+});
+
+addAgent({ agentName: "triage-agent",  completion: TRIAGE_COMPLETION,  prompt: "..." });
+addAgent({ agentName: "analyst-agent", completion: ANALYST_COMPLETION, prompt: "..." });
+```

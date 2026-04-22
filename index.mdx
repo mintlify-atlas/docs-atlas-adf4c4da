@@ -1,97 +1,89 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Agent Swarm Kit: orchestrated multi-agent AI systems"
+description: "Agent Swarm Kit is a TypeScript SDK for building framework-agnostic multi-agent AI systems. Coordinate OpenAI, Ollama, Grok, Cohere, and more in one swarm."
 ---
 
-## Setting up
+Agent Swarm Kit is a lightweight TypeScript library that lets you build orchestrated multi-agent AI systems. Define agents with custom prompts, tools, and completions — then group them into swarms that automatically route conversations, manage session history, and recover from model errors. Works with OpenAI, Ollama, Grok, Cohere, LM Studio, HuggingFace, and any OpenAI-compatible provider.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Create your first agent swarm in under five minutes with a working TypeScript example.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Core concepts" icon="lightbulb" href="/core-concepts">
+    Understand agents, swarms, tools, completions, and how they fit together.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="API Reference" icon="code" href="/api-reference/add-agent">
+    Complete reference for every function, class, and interface exported by the library.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Examples" icon="flask" href="/examples/overview">
+    Real-world demos including WebSocket chat, RAG storage, and multi-model swarms.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why Agent Swarm Kit?
 
-Everything you need to create world-class documentation.
+Agent Swarm Kit takes a different approach from other multi-agent frameworks. Rather than forcing a fixed topology, it uses a **fractal star architecture** where a triage agent routes to specialized sub-agents, each of which can have its own tools, completions, and storage. Sessions are managed automatically per client — history rotation, queuing, and disposal are handled for you.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="Any LLM provider" icon="brain" href="/guides/completions-and-adapters">
+    Swap between OpenAI, Ollama, Grok, Cohere, or a mock — no code changes needed.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Vector storage & RAG" icon="database" href="/guides/storage-and-embeddings">
+    Built-in embedding support for similarity search and retrieval-augmented generation.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="MCP integration" icon="plug" href="/guides/mcp-integration">
+    Connect agents to remote Model Context Protocol servers for external tooling.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="Built-in testing" icon="vial" href="/guides/testing-and-overrides">
+    Override any agent, tool, or completion for isolated unit testing without live LLMs.
   </Card>
-</Columns>
+</CardGroup>
 
-## Need inspiration?
+## Get started in three steps
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Install the package">
+    ```bash
+    npm install agent-swarm-kit
+    ```
+  </Step>
+  <Step title="Define your agents and swarm">
+    Register completions, agents, and tools using the setup functions. Agents are lazy-loaded by name at runtime, so you can split them across modules.
+    ```typescript
+    import { addAgent, addCompletion, addSwarm, Adapter } from "agent-swarm-kit";
+    import OpenAI from "openai";
+
+    const COMPLETION = addCompletion({
+      completionName: "openai",
+      getCompletion: Adapter.fromOpenAI(new OpenAI({ apiKey: process.env.OPENAI_API_KEY })),
+    });
+
+    const AGENT = addAgent({
+      agentName: "support-agent",
+      completion: COMPLETION,
+      prompt: "You are a helpful support agent.",
+    });
+
+    const SWARM = addSwarm({
+      swarmName: "support-swarm",
+      agentList: [AGENT],
+      defaultAgent: AGENT,
+    });
+    ```
+  </Step>
+  <Step title="Start a session">
+    Create a session for each client connection. Call `complete` to process messages and `dispose` when the session ends.
+    ```typescript
+    import { session } from "agent-swarm-kit";
+
+    const { complete, dispose } = session("user-123", SWARM);
+    const response = await complete("Hello, I need help with my order.");
+    console.log(response);
+    await dispose();
+    ```
+  </Step>
+</Steps>
+
+<Tip>
+  For a full working example including agent navigation and tools, see the [Quickstart guide](/quickstart).
+</Tip>

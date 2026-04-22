@@ -1,0 +1,178 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "Agent Swarm Kit",
+  "projectDescription": "A TypeScript SDK for building orchestrated, framework-agnostic multi-agent AI systems that coordinate LLMs from providers like OpenAI, Ollama, Grok, and Cohere.",
+  "theme": "luma",
+  "primaryColor": "#6366f1",
+  "lightColor": "#818cf8",
+  "darkColor": "#4338ca",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "core-concepts"
+            ]
+          },
+          {
+            "group": "Building Agents",
+            "pages": [
+              "guides/agents-and-swarms",
+              "guides/tools",
+              "guides/completions-and-adapters",
+              "guides/storage-and-embeddings",
+              "guides/state-and-compute"
+            ]
+          },
+          {
+            "group": "Session Management",
+            "pages": [
+              "guides/sessions",
+              "guides/navigation",
+              "guides/history-and-messages"
+            ]
+          },
+          {
+            "group": "Advanced",
+            "pages": [
+              "guides/mcp-integration",
+              "guides/testing-and-overrides",
+              "guides/policies-and-persistence",
+              "guides/background-agents",
+              "guides/structured-output"
+            ]
+          },
+          {
+            "group": "Examples",
+            "pages": [
+              "examples/overview",
+              "examples/websocket-chat",
+              "examples/rag-storage",
+              "examples/multi-model-swarm"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Setup Functions",
+            "pages": [
+              "api-reference/add-agent",
+              "api-reference/add-swarm",
+              "api-reference/add-tool",
+              "api-reference/add-completion",
+              "api-reference/add-storage",
+              "api-reference/add-embedding",
+              "api-reference/add-state",
+              "api-reference/add-policy",
+              "api-reference/add-mcp",
+              "api-reference/add-pipeline",
+              "api-reference/add-outline"
+            ]
+          },
+          {
+            "group": "Session & Execution",
+            "pages": [
+              "api-reference/session",
+              "api-reference/execute",
+              "api-reference/fork",
+              "api-reference/scope",
+              "api-reference/emit",
+              "api-reference/run-stateless"
+            ]
+          },
+          {
+            "group": "Commit & Navigation",
+            "pages": [
+              "api-reference/commit-functions",
+              "api-reference/navigation-functions",
+              "api-reference/history-functions"
+            ]
+          },
+          {
+            "group": "Classes & Utilities",
+            "pages": [
+              "api-reference/adapter",
+              "api-reference/storage-class",
+              "api-reference/state-class",
+              "api-reference/persist",
+              "api-reference/schema-and-config"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Multi-agent orchestration with triage-style routing between specialized agents",
+    "Framework-agnostic: integrates with OpenAI, Ollama, Grok, Cohere, LM Studio, HuggingFace, and Cortex",
+    "Model Context Protocol (MCP) support for connecting to remote tool servers",
+    "Automatic client session management with message history, queuing, and disposal",
+    "Vector storage with RAG (Retrieval-Augmented Generation) and embedding support",
+    "Background agent execution via fork/scope for isolated parallel tasks",
+    "Structured JSON output with schema validation and automatic retries",
+    "Built-in unit testing framework with per-component override capabilities",
+    "Shared and per-client state/storage with optional Redis persistence",
+    "Human operator passthrough for escalating AI conversations to live agents",
+    "Automatic model rescue/recovery for invalid or empty LLM outputs",
+    "Dependency inversion: agents lazy-loaded at runtime by string name"
+  ],
+  "publicApiSurface": [
+    "addAgent(schema: IAgentSchema): AgentName",
+    "addSwarm(schema: ISwarmSchema): SwarmName",
+    "addTool(schema: IAgentTool): ToolName",
+    "addCompletion(schema: ICompletionSchema): CompletionName",
+    "addStorage(schema: IStorageSchema): StorageName",
+    "addEmbedding(schema: IEmbeddingSchema): EmbeddingName",
+    "addState(schema: IStateSchema): StateName",
+    "addPolicy(schema: IPolicySchema): PolicyName",
+    "addMCP(schema: IMCPSchema): MCPName",
+    "addPipeline(schema: IPipelineSchema): PipelineName",
+    "addOutline(schema: IOutlineSchema): OutlineName",
+    "addAdvisor(schema: IAdvisorSchema): AdvisorName",
+    "session(clientId, swarmName): { complete, dispose }",
+    "session.scheduled(clientId, swarmName, config): { complete, dispose }",
+    "session.rate(clientId, swarmName, config): { complete, dispose }",
+    "makeConnection(sendFn, clientId, swarmName): ReceiveMessageFn",
+    "execute(input, clientId, agentName?): Promise<void>",
+    "emit(message, clientId, agentName?): Promise<void>",
+    "fork(fn, options): Promise<T>",
+    "scope(fn): Promise<T>",
+    "runStateless(input, clientId, agentName): Promise<string>",
+    "commitToolOutput(toolId, content, clientId, agentName): Promise<void>",
+    "commitSystemMessage(message, clientId, agentName): Promise<void>",
+    "commitUserMessage(message, clientId, agentName): Promise<void>",
+    "commitFlush(clientId, agentName): Promise<void>",
+    "changeToAgent(agentName, clientId): Promise<void>",
+    "changeToPrevAgent(clientId): Promise<void>",
+    "changeToDefaultAgent(clientId): Promise<void>",
+    "getAgentName(clientId): Promise<AgentName>",
+    "getLastUserMessage(clientId): Promise<string>",
+    "getLastAssistantMessage(clientId): Promise<string>",
+    "overrideAgent(schema): void",
+    "overrideTool(schema): void",
+    "overrideCompletion(schema): void",
+    "Storage.take(options): Promise<T[]>",
+    "Storage.upsert(options): Promise<void>",
+    "State.getState(clientId, stateName): Promise<T>",
+    "State.setState(value, clientId, stateName): Promise<void>",
+    "Adapter.fromOpenAI(client, model?): TCompleteFn",
+    "Adapter.fromOllama(client, model?): TCompleteFn",
+    "Adapter.fromGrok(client, model?): TCompleteFn",
+    "Adapter.fromCohereClientV2(client, model?): TCompleteFn",
+    "Adapter.fromLMStudio(client, model?): TCompleteFn",
+    "Adapter.fromHf(client, model?): TCompleteFn",
+    "Adapter.fromCortex(model?, baseUrl?): TCompleteFn",
+    "setConfig(config: Partial<IGlobalConfig>): void",
+    "listenAgentEvent(clientId, agentName, callback): Dispose",
+    "listenSessionEvent(clientId, callback): Dispose",
+    "listenStorageEvent(clientId, storageName, callback): Dispose"
+  ]
+}

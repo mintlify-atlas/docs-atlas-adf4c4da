@@ -1,0 +1,126 @@
+---
+title: "addStorage — set up vector storage for agents"
+description: "Register a named vector storage bucket with an embedding engine, indexer, and optional persistence so agents can upsert, search, and retrieve items."
+---
+
+`addStorage` registers a vector storage engine in the global storage registry. Agents reference storages by name in their `storages` array. At runtime, the swarm maintains one storage instance per `(clientId, storageName)` pair unless the storage is marked `shared`, in which case all clients share a single instance. Items are indexed via `createIndex` and searched using the associated embedding engine.
+
+## Signature
+
+```typescript
+function addStorage<T extends IStorageData = IStorageData>(
+  storageSchema: IStorageSchema<T>
+): StorageName
+```
+
+## Parameters
+
+<ParamField path="storageSchema" type="IStorageSchema<T>" required>
+  Configuration object for the storage. `T` must extend `IStorageData` (requires at minimum an `id: string | number` field).
+
+  <ParamField path="storageName" type="StorageName" required>
+    Unique string identifier for this storage within the swarm.
+  </ParamField>
+
+  <ParamField path="embedding" type="EmbeddingName" required>
+    Name of the embedding engine (registered with `addEmbedding`) used to vectorize items and search queries.
+  </ParamField>
+
+  <ParamField path="createIndex" type="(item: T) => Promise<string> | string | Record<string, string> | Promise<Record<string, string>>" required>
+    Generates the text representation of an item that will be embedded and indexed. Return a plain string or an object mapping field names to strings for multi-field indexing.
+  </ParamField>
+
+  <ParamField path="shared" type="boolean">
+    When `true`, a single storage instance is shared across all clients. Initializes immediately on `addStorage`. Useful for reference data or a global knowledge base.
+  </ParamField>
+
+  <ParamField path="persist" type="boolean">
+    When `true`, storage data is serialized to disk or external storage between restarts.
+  </ParamField>
+
+  <ParamField path="getData" type="(clientId: string, storageName: StorageName, defaultValue: T[]) => Promise<T[]> | T[]">
+    Custom loader. Called once when a storage instance is initialized. Override to hydrate from a database instead of the default persistence layer.
+  </ParamField>
+
+  <ParamField path="setData" type="(data: T[], clientId: string, storageName: StorageName) => Promise<void> | void">
+    Custom writer. Called whenever storage data changes. Override to sync changes back to your database.
+  </ParamField>
+
+  <ParamField path="getDefaultData" type="(clientId: string, storageName: StorageName) => Promise<T[]> | T[]">
+    Provides the initial dataset when no persisted data exists. Useful for seeding reference data per client.
+  </ParamField>
+
+  <ParamField path="callbacks" type="Partial<IStorageCallbacks<T>>">
+    Lifecycle hooks for storage events. Available hooks: `onUpdate`, `onSearch`, `onInit`, `onDispose`.
+  </ParamField>
+
+  <ParamField path="docDescription" type="string">
+    Human-readable description for documentation and tooling introspection.
+  </ParamField>
+</ParamField>
+
+## Returns
+
+<ResponseField name="StorageName" type="string" required>
+  The `storageName` value from the provided schema. Add this to an agent's `storages` array to give the agent access.
+</ResponseField>
+
+## Example
+
+```typescript
+import { addStorage, addEmbedding } from "agent-swarm-kit";
+
+interface KnowledgeItem {
+  id: string;
+  title: string;
+  body: string;
+  category: string;
+}
+
+const KB_STORAGE = addStorage<KnowledgeItem>({
+  storageName: "knowledge_base",
+  embedding: "text_embedding",
+
+  // Index both title and body for richer search results
+  createIndex: (item) => `${item.title}\n${item.body}`,
+
+  // Seed each new client with the global article set
+  getDefaultData: async (clientId) => {
+    return db.articles.findAll({ active: true });
+  },
+
+  // Persist user-specific annotations back to the database
+  getData: async (clientId, storageName, defaultValue) => {
+    const saved = await db.userArticles.findByClient(clientId);
+    return saved.length ? saved : defaultValue;
+  },
+  setData: async (data, clientId) => {
+    await db.userArticles.upsertForClient(clientId, data);
+  },
+
+  callbacks: {
+    onSearch: (search, index, clientId) => {
+      console.log(`[${clientId}] searching knowledge_base for: "${search}"`);
+    },
+    onUpdate: (items, clientId) => {
+      console.log(`[${clientId}] knowledge_base updated, ${items.length} items.`);
+    },
+  },
+
+  docDescription: "Per-client knowledge base for RAG-style document retrieval.",
+});
+```
+
+To search the storage at runtime, use the `storageSearch` function:
+
+```typescript
+import { storageSearch } from "agent-swarm-kit";
+
+const results = await storageSearch(
+  "knowledge_base",
+  "How do I request a refund?",
+  5,      // top-N results
+  0.7,    // minimum similarity score
+  clientId
+);
+```

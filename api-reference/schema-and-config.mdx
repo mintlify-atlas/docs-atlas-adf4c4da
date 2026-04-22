@@ -1,0 +1,311 @@
+---
+title: "Global config and Schema utilities"
+description: "setConfig merges partial options into the global configuration, while Schema provides session memory read/write and object serialization utilities."
+---
+
+Two utilities that cut across the entire framework: `setConfig` lets you tune every tunable behaviour of agent-swarm-kit from a single call site, and `Schema` gives tools a way to read and write per-client session memory as a typed object.
+
+## setConfig
+
+`setConfig` merges a partial `IGlobalConfig` object into the global configuration singleton. Call it once before starting any sessions, typically in your app's bootstrap file.
+
+```typescript
+export const setConfig = (config: Partial<IGlobalConfig>) => {
+  Object.assign(GLOBAL_CONFIG, config);
+};
+```
+
+```typescript
+import { setConfig } from "agent-swarm-kit";
+
+setConfig({
+  CC_LOGGER_ENABLE_DEBUG: true,
+  CC_LOGGER_ENABLE_CONSOLE: true,
+  CC_PERSIST_ENABLED_BY_DEFAULT: true,
+  CC_PERSIST_EMBEDDING_CACHE: true,
+  CC_MAX_TOOL_CALLS: 3,
+});
+```
+
+Only the keys you provide are updated; all other defaults remain unchanged.
+
+---
+
+## IGlobalConfig reference
+
+### Logging
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_LOGGER_ENABLE_LOG` | `boolean` | `true` | Enable general-purpose log output |
+| `CC_LOGGER_ENABLE_INFO` | `boolean` | `false` | Enable info-level log output |
+| `CC_LOGGER_ENABLE_DEBUG` | `boolean` | `false` | Enable verbose debug output |
+| `CC_LOGGER_ENABLE_CONSOLE` | `boolean` | `false` | Mirror all logs to `console.*` |
+
+### History and message limits
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_KEEP_MESSAGES` | `number` | `15` | Maximum messages retained in per-client history |
+| `CC_MAX_TOOL_CALLS` | `number` | `1` | Maximum tool calls allowed per single execution |
+| `CC_MAX_NESTED_EXECUTIONS` | `number` | `20` | Maximum nested tool-call iterations before throwing |
+
+### Agent output behaviour
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_EMPTY_OUTPUT_PLACEHOLDERS` | `string[]` | Array of 10 phrases | Fallback replies when the model returns empty output |
+| `CC_AGENT_DISALLOWED_TAGS` | `string[]` | `["tool_call", "toolcall", "tool"]` | XML tag names stripped from agent output |
+| `CC_AGENT_DISALLOWED_SYMBOLS` | `string[]` | `["{", "}"]` | Character sequences stripped from agent output |
+| `CC_AGENT_SYSTEM_PROMPT` | `string[] \| undefined` | `undefined` | Additional system prompt lines injected into every agent |
+| `CC_THROW_WHEN_NAVIGATION_RECURSION` | `boolean` | `true` | Throw an error when agent navigation recurses |
+
+### Model error recovery
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_RESQUE_STRATEGY` | `"flush" \| "recomplete" \| "custom"` | `"flush"` | How to recover from invalid model output or tool-call failures |
+| `CC_TOOL_CALL_EXCEPTION_FLUSH_PROMPT` | `string` | `"Start the conversation"` | Prompt injected when using the `flush` recovery strategy |
+| `CC_TOOL_CALL_EXCEPTION_RECOMPLETE_PROMPT` | `string` | Multi-line correction prompt | Prompt injected when using the `recomplete` recovery strategy |
+| `CC_TOOL_CALL_EXCEPTION_CUSTOM_FUNCTION` | `(clientId, agentName) => Promise<ISwarmMessage \| null>` | Returns `null` | Custom recovery function used when strategy is `"custom"` |
+
+### Persistence
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_PERSIST_ENABLED_BY_DEFAULT` | `boolean` | `true` | Enable file-system persistence for state and storage by default |
+| `CC_PERSIST_MEMORY_STORAGE` | `boolean` | `true` | Persist session memory (`Schema.writeSessionMemory`) to disk |
+| `CC_PERSIST_EMBEDDING_CACHE` | `boolean` | `false` | Cache computed embeddings to disk to reduce API costs |
+| `CC_SKIP_POSIX_RENAME` | `boolean` | `false` | Skip POSIX atomic rename in `writeFileAtomic` |
+| `CC_STORAGE_DISABLE_GET_DATA` | `boolean` | `false` | Disable all storage data fetches — useful in unit tests |
+
+### Storage search
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_STORAGE_SEARCH_SIMILARITY` | `number` | `0.65` | Default cosine similarity threshold for `Storage.take` |
+| `CC_STORAGE_SEARCH_POOL` | `number` | `5` | Default maximum results for storage searches |
+
+### Swarm navigation
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_SWARM_AGENT_CHANGED` | `(clientId, agentName, swarmName) => Promise<void>` | No-op | Called after the active agent changes |
+| `CC_SWARM_DEFAULT_AGENT` | `(clientId, swarmName, defaultAgent) => Promise<AgentName>` | Returns `defaultAgent` | Override the default agent for new sessions |
+| `CC_SWARM_DEFAULT_STACK` | `(clientId, swarmName) => Promise<AgentName[]>` | Returns `[]` | Override the initial navigation stack |
+| `CC_SWARM_STACK_CHANGED` | `(clientId, navigationStack, swarmName) => Promise<void>` | No-op | Called after the navigation stack changes |
+
+### State and storage overrides
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_DEFAULT_STATE_GET` | `(clientId, stateName, defaultState) => Promise<T>` | Returns `defaultState` | Global override for state retrieval |
+| `CC_DEFAULT_STATE_SET` | `(state, clientId, stateName) => Promise<void>` | No-op | Global override for state persistence |
+| `CC_DEFAULT_STORAGE_GET` | `(clientId, storageName, defaultValue) => Promise<T[]>` | Returns `defaultValue` | Global override for storage data retrieval |
+| `CC_DEFAULT_STORAGE_SET` | `(data, clientId, storageName) => Promise<void>` | No-op | Global override for storage data persistence |
+
+### Policy
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_AUTOBAN_ENABLED_BY_DEFAULT` | `boolean` | `false` | Automatically ban clients that fail policy validation |
+| `CC_BANHAMMER_PLACEHOLDER` | `string` | `"I am not going to discuss it!"` | Message returned to banned clients |
+| `CC_DEFAULT_POLICY_GET_BAN_CLIENTS` | `(policyName, swarmName) => SessionId[]` | Returns `[]` | Retrieve the initial list of banned clients |
+| `CC_DEFAULT_POLICY_GET` | `(policyName, swarmName) => SessionId[]` | Returns `[]` | Read current ban list |
+| `CC_DEFAULT_POLICY_SET` | `(clientIds, policyName, swarmName) => Promise<void>` | No-op | Write updated ban list |
+
+### Embedding cache
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_DEFAULT_READ_EMBEDDING_CACHE` | `(embeddingName, stringHash) => Promise<number[] \| null>` | Returns `null` | Read a cached embedding vector |
+| `CC_DEFAULT_WRITE_EMBEDDING_CACHE` | `(embeddings, embeddingName, stringHash) => Promise<void>` | No-op | Store a computed embedding vector |
+
+### Adapter factories
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_GET_AGENT_HISTORY_ADAPTER` | `(clientId, agentName) => IHistoryAdapter` | Returns `HistoryAdapter` | Override the message history adapter |
+| `CC_GET_CLIENT_LOGGER_ADAPTER` | `() => ILoggerAdapter` | Returns `LoggerAdapter` | Override the per-client logger adapter |
+| `CC_AGENT_MAP_TOOLS` | `(tools, clientId, agentName) => IToolCall[]` | Identity function | Transform the tool list before each completion |
+| `CC_AGENT_OUTPUT_MAP` | `(message) => ISwarmMessage` | Identity function | Transform raw model output messages |
+| `CC_AGENT_OUTPUT_TRANSFORM` | `(input, clientId, agentName) => string` | Strips disallowed XML tags | Post-process text output |
+| `CC_AGENT_DEFAULT_VALIDATION` | `(output) => string \| null` | `validateDefault` | Validate agent text output (return error string or null) |
+| `CC_AGENT_HISTORY_FILTER` | `(agentName) => (message) => boolean` | Scopes `tool`/`tool_calls` to agent | Filter messages for per-agent history |
+| `CC_DEFAULT_AGENT_TOOL_VALIDATE` | `(dto) => boolean` | Returns `true` | Validate tool parameters before execution |
+
+### Miscellaneous
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `CC_PROCESS_UUID` | `string` | Random UUID | Unique identifier for the current process |
+| `CC_NAME_TO_TITLE` | `(name: string) => string` | `nameToTitle` utility | Convert camelCase/snake_case names to title case |
+| `CC_FN_PLANTUML` | `(uml: string) => Promise<string>` | Returns `""` | Process PlantUML diagram strings |
+| `CC_DEFAULT_CONNECT_OPERATOR` | `(clientId, agentName) => connector` | `OperatorAdapter.connectOperator` | Default human-operator connection factory |
+| `CC_ENABLE_OPERATOR_TIMEOUT` | `boolean` | `false` | Enable timeout handling in `ClientOperator` |
+
+---
+
+## Schema class
+
+`Schema` is a singleton (`SchemaUtils`) that provides three public utilities: session memory access and object serialisation.
+
+### `Schema.writeSessionMemory`
+
+Writes an object to the in-memory (and optionally persisted) session store for a client. Returns the stored value after applying any merge logic.
+
+```typescript
+Schema.writeSessionMemory<T extends object = object>(
+  clientId: string,
+  value: T
+): Promise<T>
+```
+
+<ParamField path="clientId" type="string" required>
+  The active session ID. The session must exist.
+</ParamField>
+
+<ParamField path="value" type="T extends object" required>
+  The object to store. Merged into the existing session memory.
+</ParamField>
+
+<ResponseField name="returns" type="Promise<T>">
+  The stored memory object after the write.
+</ResponseField>
+
+If `CC_PERSIST_MEMORY_STORAGE` is `true`, the value is also written to disk via `PersistMemoryAdapter.setMemory`.
+
+```typescript
+import { Schema } from "agent-swarm-kit";
+
+await Schema.writeSessionMemory(clientId, { selectedProduct: "Galaxy S24" });
+```
+
+---
+
+### `Schema.readSessionMemory`
+
+Reads the current session memory for a client. If `CC_PERSIST_MEMORY_STORAGE` is `true` and the value is not yet in the in-process cache, it is loaded from disk.
+
+```typescript
+Schema.readSessionMemory<T extends object = object>(
+  clientId: string
+): Promise<T>
+```
+
+<ParamField path="clientId" type="string" required>
+  The active session ID.
+</ParamField>
+
+<ResponseField name="returns" type="Promise<T>">
+  The current session memory object. Returns an empty object `{}` if no memory has been set.
+</ResponseField>
+
+```typescript
+import { Schema } from "agent-swarm-kit";
+
+const memory = await Schema.readSessionMemory<{ selectedProduct: string }>(clientId);
+console.log(memory.selectedProduct); // "Galaxy S24"
+```
+
+---
+
+### `Schema.serialize`
+
+Serialises a plain object or an array of objects into a human-readable multi-line string. Each field is rendered as `Key: value` with keys converted via `CC_NAME_TO_TITLE` and values truncated to 50 characters by default.
+
+```typescript
+Schema.serialize<T extends object = any>(
+  data: T[] | T,
+  map?: {
+    mapKey?: (name: string) => string;
+    mapValue?: (key: string, value: string) => string;
+  }
+): string
+```
+
+<ParamField path="data" type="T[] | T" required>
+  A single object or array of objects to serialise.
+</ParamField>
+
+<ParamField path="map.mapKey" type="(name: string) => string">
+  Override the key formatter. Defaults to `CC_NAME_TO_TITLE` (converts camelCase to "Camel Case").
+</ParamField>
+
+<ParamField path="map.mapValue" type="(key: string, value: string) => string">
+  Override the value formatter. Defaults to `value.slice(0, 50)` (truncate to 50 chars).
+</ParamField>
+
+<ResponseField name="returns" type="string">
+  A newline-separated string of `Key: value` pairs. Multiple objects are separated by four newlines.
+</ResponseField>
+
+```typescript
+import { Schema } from "agent-swarm-kit";
+
+const phones = [
+  { id: 1, title: "Galaxy S24", diagonal: 6.7 },
+  { id: 2, title: "Pixel 8",    diagonal: 6.3 },
+];
+
+const text = Schema.serialize(phones);
+/*
+Id: 1
+Title: Galaxy S24
+Diagonal: 6.7
+
+
+Id: 2
+Title: Pixel 8
+Diagonal: 6.3
+*/
+```
+
+Custom formatters:
+
+```typescript
+const compact = Schema.serialize(phones, {
+  mapKey: (k) => k.toUpperCase(),
+  mapValue: (_, v) => v,
+});
+```
+
+---
+
+## Full configuration example
+
+```typescript
+import { setConfig } from "agent-swarm-kit";
+import { PersistStateAdapter, PersistStorageAdapter } from "agent-swarm-kit";
+import { createClient } from "redis";
+
+const redis = createClient({ url: process.env.REDIS_URL });
+await redis.connect();
+
+setConfig({
+  // Enable embedding cache to save OpenAI embedding API costs
+  CC_PERSIST_EMBEDDING_CACHE: true,
+  CC_DEFAULT_READ_EMBEDDING_CACHE: async (embeddingName, hash) => {
+    const raw = await redis.get(`embed:${embeddingName}:${hash}`);
+    return raw ? JSON.parse(raw) : null;
+  },
+  CC_DEFAULT_WRITE_EMBEDDING_CACHE: async (embeddings, embeddingName, hash) => {
+    await redis.set(`embed:${embeddingName}:${hash}`, JSON.stringify(embeddings));
+  },
+
+  // Notify application when agent switches
+  CC_SWARM_AGENT_CHANGED: async (clientId, agentName, swarmName) => {
+    console.log(`[${swarmName}] ${clientId} → ${agentName}`);
+  },
+
+  // Use recomplete strategy for LMStudio models
+  CC_RESQUE_STRATEGY: "recomplete",
+
+  // Allow up to 3 tool calls per turn
+  CC_MAX_TOOL_CALLS: 3,
+
+  // Enable verbose debug output during development
+  CC_LOGGER_ENABLE_DEBUG: true,
+  CC_LOGGER_ENABLE_CONSOLE: true,
+});
+```

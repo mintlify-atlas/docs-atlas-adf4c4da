@@ -1,0 +1,97 @@
+---
+title: "execute — trigger agent execution"
+description: "Send a message to the active agent from inside a tool call and get the agent's response. Use executeForce to skip the active-agent guard."
+---
+
+`execute` sends a message to the current agent as if it originated from the tool layer, triggering a full LLM completion cycle and returning the model's response. It is designed for use **inside tool calls** — for example, after writing tool output to history, calling `execute` with an empty string makes the agent produce its final reply.
+
+## execute()
+
+Sends `content` to the active agent for the session identified by `clientId`. If `agentName` no longer matches the active agent (because navigation occurred), the call is silently skipped and returns `""`.
+
+```typescript
+function execute(
+  content: string,
+  clientId: string,
+  agentName: AgentName
+): Promise<string>
+```
+
+<ParamField path="content" type="string" required>
+  The message to send to the agent. Pass an empty string `""` to trigger the agent to produce its next response without adding new content to the conversation.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The name of the agent that should process the message. If the active agent has changed since the tool was called, the execution is skipped.
+</ParamField>
+
+<ResponseField name="result" type="Promise<string>">
+  The agent's response string, or `""` if execution was skipped because the agent changed.
+</ResponseField>
+
+### Example — inside a tool call
+
+```typescript
+import { addTool, execute, commitToolOutput } from "agent-swarm-kit";
+
+addTool({
+  toolName: "fetch-price",
+  call: async ({ toolId, clientId, agentName, isLast }) => {
+    const price = await fetchBtcPrice();
+    // Write the tool result to history
+    await commitToolOutput(toolId, `BTC price: $${price}`, clientId, agentName);
+    // If this is the last tool in the batch, trigger the agent's final reply
+    if (isLast) {
+      await execute("", clientId, agentName);
+    }
+  },
+  // ...
+});
+```
+
+---
+
+## executeForce()
+
+Same as `execute` but skips the active-agent check. The message is always delivered to the currently active agent regardless of which agent was active when the call originated.
+
+```typescript
+function executeForce(
+  content: string,
+  clientId: string
+): Promise<string>
+```
+
+<ParamField path="content" type="string" required>
+  The message to deliver to the active agent.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ResponseField name="result" type="Promise<string>">
+  The agent's response string.
+</ResponseField>
+
+### When to use execute vs executeForce
+
+| | `execute` | `executeForce` |
+|---|---|---|
+| Agent-change guard | Yes — skips if agent changed | No — always executes |
+| Requires `agentName` | Yes | No |
+| Use when | Inside a tool call where agent identity matters | Programmatic triggers that must fire regardless of navigation |
+
+### Example
+
+```typescript
+import { executeForce } from "agent-swarm-kit";
+
+// Trigger the active agent without caring which agent is active
+const response = await executeForce("Summarize the conversation.", clientId);
+console.log(response);
+```

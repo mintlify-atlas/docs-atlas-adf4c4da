@@ -1,0 +1,192 @@
+---
+title: "Client sessions: connect users to the swarm"
+description: "Learn the three session models — session, makeConnection, and Chat — and how to manage their full lifecycle including disposal and auto-cleanup."
+---
+
+Every client interaction with a swarm is managed through a session. A session binds a `clientId` to a `swarmName`, initializes message history, queues executions, and tracks the active agent. Agent Swarm Kit provides three session models to cover different integration patterns: `session` for WebSocket and persistent connections, `makeConnection` for a pub/sub publish-subscribe model, and `Chat` for simple CLI and high-level interfaces. Each model handles resource cleanup differently, so choose the one that matches how your transport layer delivers and receives messages.
+
+<Tabs>
+  <Tab title="session">
+    `session(clientId, swarmName)` creates a persistent session and returns two methods: `complete` to send a message and receive a reply, and `dispose` to tear down the session when the client disconnects.
+
+    Calls to `complete` are automatically queued so messages process one at a time per client, even if multiple arrive concurrently.
+
+    ```typescript
+    import { session, getAgentName } from "agent-swarm-kit";
+
+    Bun.serve({
+      fetch(req, server) {
+        const clientId = new URL(req.url).searchParams.get("clientId");
+        server.upgrade(req, {
+          data: { clientId, session: session(clientId, SwarmName.TestSwarm) },
+        });
+      },
+      websocket: {
+        async message(ws, message) {
+          const answer = await ws.data.session.complete(JSON.parse(message).data);
+          ws.send(JSON.stringify({
+            data: answer,
+            agentName: await getAgentName(ws.data.clientId),
+          }));
+        },
+        async close(ws) {
+          await ws.data.session.dispose();
+        },
+      },
+    });
+    ```
+
+    <ParamField path="clientId" type="string" required>
+      A unique identifier for the client. Used as the key for history, navigation state, and all per-session resources.
+    </ParamField>
+
+    <ParamField path="swarmName" type="SwarmName" required>
+      The name of the swarm to connect the client to. Must be registered with `addSwarm` before calling `session`.
+    </ParamField>
+
+    <ParamField path="onDispose" type="() => void">
+      Optional callback invoked after the session is fully disposed. Use it to clean up external resources tied to the client.
+    </ParamField>
+
+    ### Scheduled and rate-limited variants
+
+    When your transport layer can deliver multiple messages in quick bursts — for example a Telegram bot receiving rapid taps — the plain `session` will queue every message. Two variants give you more control:
+
+    **`session.scheduled(clientId, swarmName, { delay })`** batches rapid messages. When a call arrives, it immediately writes the user message to history, then waits `delay` milliseconds (default 1 000 ms) before actually executing. If another message arrives during the delay, the timer resets. Only the final message in the burst triggers a completion.
+
+    ```typescript
+    const { complete, dispose } = session.scheduled("client-123", "TaskSwarm", { delay: 2000 });
+    const result = await complete("Delayed message"); // executes 2 s after the last call
+    ```
+
+    **`session.rate(clientId, swarmName, { delay })`** enforces a minimum gap between executions. If a call arrives before `delay` milliseconds have elapsed since the last execution, it is silently dropped (returns an empty string) rather than queued. Use this when you want hard throttling instead of batching.
+
+    ```typescript
+    const { complete, dispose } = session.rate("client-123", "TaskSwarm", { delay: 5000 });
+    const result = await complete("Throttled message"); // max one execution every 5 s
+    ```
+
+    <ParamField path="delay" type="number">
+      Milliseconds to wait before executing (scheduled) or minimum gap between executions (rate). Defaults to 1 000 ms for both variants.
+    </ParamField>
+  </Tab>
+  <Tab title="makeConnection">
+    `makeConnection(sendFn, clientId, swarmName)` uses a pub/sub model. You pass a callback that the swarm calls with outgoing messages (`sendFn`), and the function returns a `receive` callback you call with each incoming message. This pattern pairs naturally with frameworks that separate send and receive into event handlers.
+
+    ```typescript
+    import { makeConnection, disposeConnection } from "agent-swarm-kit";
+    import { Subject } from "functools-kit";
+
+    app.get("/api/v1/session/:clientId", upgradeWebSocket((ctx) => {
+      const clientId = ctx.req.param("clientId");
+      const incomingSubject = new Subject<string>();
+
+      return {
+        onOpen(_, ws) {
+          const receive = makeConnection(
+            async (outgoing) => ws.send(JSON.stringify(outgoing)),
+            clientId,
+            ROOT_SWARM
+          );
+          incomingSubject.subscribe(receive);
+        },
+        onMessage(event) {
+          incomingSubject.next(JSON.parse(event.data.toString()).data);
+        },
+        onClose: () => {
+          disposeConnection(clientId, ROOT_SWARM);
+        },
+      };
+    }));
+    ```
+
+    Like `session`, `makeConnection` has `.scheduled` and `.rate` variants with the same semantics and `delay` option.
+
+    <ParamField path="sendFn" type="(outgoing: string) => Promise<void>" required>
+      A function the swarm calls to deliver responses back to the client. Typically wraps `ws.send` or an equivalent transport write.
+    </ParamField>
+
+    <ParamField path="clientId" type="string" required>
+      Unique client identifier.
+    </ParamField>
+
+    <ParamField path="swarmName" type="SwarmName" required>
+      The swarm to connect to.
+    </ParamField>
+  </Tab>
+  <Tab title="Chat">
+    `Chat` is a singleton `ChatUtils` instance that manages a pool of chat sessions internally. It is designed for CLI tools, Telegram bots, and other interfaces where you want a simple `sendMessage` / `beginChat` API without managing session lifecycle directly.
+
+    Sessions are automatically disposed after 15 minutes of inactivity. An inactivity check runs every 60 seconds.
+
+    ```typescript
+    import { Chat, getAgentName } from "agent-swarm-kit";
+    import * as readline from "readline";
+
+    const CLIENT_ID = "binance-candle-chat";
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+
+    const askQuestion = async () => {
+      rl.question(`[${await getAgentName(CLIENT_ID)}] => `, async (input) => {
+        if (input === "exit") {
+          rl.close();
+          return;
+        }
+        const output = await Chat.sendMessage(CLIENT_ID, input, SwarmName.TradingSwarm);
+        console.log(`[${await getAgentName(CLIENT_ID)}]: ${output}`);
+        askQuestion();
+      });
+    };
+
+    await Chat.beginChat(CLIENT_ID, SwarmName.TradingSwarm);
+    askQuestion();
+    ```
+
+    | Method | Description |
+    |---|---|
+    | `Chat.beginChat(clientId, swarmName)` | Initializes the session for a client. Idempotent — safe to call multiple times. |
+    | `Chat.sendMessage(clientId, message, swarmName)` | Sends a message and returns the agent's reply. Creates the session if it does not exist. |
+    | `Chat.dispose(clientId, swarmName)` | Manually disposes the session. |
+    | `Chat.listenDispose(clientId, swarmName, fn)` | Registers a callback that fires when the session is disposed, either manually or due to inactivity. |
+  </Tab>
+</Tabs>
+
+## Disposing sessions
+
+Every session model requires explicit cleanup when a client disconnects. Failing to dispose a session leaks history, agent state, storage references, and performance counters.
+
+**`dispose()`** — available on the object returned by `session(...)`, it tears down everything attached to that client:
+
+```typescript
+const { complete, dispose } = session(clientId, "support-swarm");
+// … later, on disconnect:
+await dispose();
+```
+
+**`disposeConnection(clientId, swarmName)`** — the standalone function used with `makeConnection`. It performs the same full cleanup: session, swarm, agents, histories, storage, state, compute, MCP connections, and navigation state.
+
+```typescript
+import { disposeConnection } from "agent-swarm-kit";
+
+await disposeConnection(clientId, ROOT_SWARM);
+```
+
+Both paths call the same underlying logic. The `dispose` method on a `session` object is a thin wrapper around `disposeConnection`.
+
+<Note>
+  All commit and navigation functions silently skip their work if the session has been disposed, so you do not need to guard every call site against disposal race conditions.
+</Note>
+
+## Checking session state
+
+Use `hasSession(clientId)` to check whether a session is currently active before calling session-scoped functions:
+
+```typescript
+import { hasSession } from "agent-swarm-kit";
+
+if (hasSession(clientId)) {
+  const reply = await complete("Are you still there?");
+}
+```
+
+This is useful in background tasks or scheduled jobs that may outlive the client's connection.

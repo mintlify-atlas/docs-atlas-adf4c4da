@@ -1,0 +1,80 @@
+---
+title: "Example projects for Agent Swarm Kit"
+description: "Explore ten demo projects covering WebSocket servers, crypto trading swarms, Redis persistence, load balancing, voice transcription, and token rotation."
+keywords: ["agent-swarm-kit", "demos", "examples", "multi-agent", "WebSocket", "Ollama", "Redis"]
+---
+
+The `agent-swarm-kit` repository ships with a `demo/` folder containing ten fully-functional projects. Each demo is a standalone application you can fork, run, and adapt. They cover the full breadth of the library: single-agent chatbots, multi-model routing swarms, Redis-backed persistence, Nginx load balancing, Whisper voice transcription, Telegram bots, and more. Clone the repository, navigate into any demo directory, and run `npm install && npm start` to see the library in action.
+
+<CardGroup cols={2}>
+  <Card
+    title="binance-candle-chat"
+    icon="chart-line"
+    href="https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/binance-candle-chat"
+  >
+    A cryptocurrency trading swarm with a triage agent routing to five specialized trader agents (BTC, ETH, BNB, XRP, SOL) that calculate buy/sell orders and predict trends using OpenAI completion.
+  </Card>
+  <Card
+    title="it-consulting-swarm"
+    icon="server"
+    href="https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/it-consulting-swarm"
+  >
+    A multi-agent consulting system where a triage agent routes queries to domain specialists covering tech trends, cybersecurity, environment, health, and finance—all powered by OpenAI.
+  </Card>
+  <Card
+    title="langchain-stream"
+    icon="bolt"
+    href="https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/langchain-stream"
+  >
+    A pharma sales demo that integrates LangChain and Cohere for real-time token streaming, alongside Ollama and LM Studio, demonstrating how to stream agent responses token-by-token.
+  </Card>
+  <Card
+    title="redis-persist-chat"
+    icon="database"
+    href="https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/redis-persist-chat"
+  >
+    A chat system that persists conversation history, agent states, and vector storage data (including a Tic-tac-toe game state) in Redis, with content policies to restrict sensitive topics.
+  </Card>
+  <Card
+    title="nginx-balancer-chat"
+    icon="shuffle"
+    href="https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/nginx-balancer-chat"
+  >
+    A test environment demonstrating horizontal scaling by load-balancing five identical chat instances behind Nginx, with each agent reporting its server port using OpenAI completion.
+  </Card>
+  <Card
+    title="cohere-token-rotate"
+    icon="rotate"
+    href="https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/cohere-token-rotate"
+  >
+    A pharma sales system that rotates across ten Cohere trial API tokens in parallel using `RoundRobin.create`, maximizing throughput while staying within per-key rate limits.
+  </Card>
+  <Card
+    title="whisper-voice-chat"
+    icon="microphone"
+    href="https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/whisper-voice-chat"
+  >
+    A voice-based chat system that transcribes audio in real time with OpenAI Whisper and routes the resulting text to a Nemotron Mini agent running locally via Ollama.
+  </Card>
+  <Card
+    title="telegram-ollama-chat"
+    icon="send"
+    href="https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/telegram-ollama-chat"
+  >
+    A Telegram bot that hosts a pharma sales swarm: a triage agent routes requests to a sales agent, both backed by Ollama, with shared product data stored in a common storage.
+  </Card>
+  <Card
+    title="repl-phone-seller"
+    icon="terminal"
+    href="https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/repl-phone-seller"
+  >
+    A REPL terminal app where a sales agent helps users search for phones by keyword or screen diagonal and add selections to a basket, backed by Ollama completions and vector storage.
+  </Card>
+  <Card
+    title="client-server-chat"
+    icon="globe"
+    href="https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/client-server-chat"
+  >
+    A WebSocket pharma sales demo where each browser tab connects with a unique `clientId` URL parameter, and a single Saiga Yandex GPT agent manages consultations and cart operations.
+  </Card>
+</CardGroup>

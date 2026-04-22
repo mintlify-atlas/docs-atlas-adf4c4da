@@ -1,0 +1,326 @@
+---
+title: "Vector storage and RAG with embeddings"
+description: "Set up embedding-backed vector storage for similarity search and retrieval-augmented generation, with per-client and shared storage options."
+keywords: ["storage", "embedding", "RAG", "vector search", "addStorage", "addEmbedding", "SharedStorage", "nomic-embed-text"]
+---
+
+Storage in Agent Swarm Kit provides agents with long-term, searchable memory. Each storage is backed by an embedding model that converts text to vectors, enabling similarity-based retrieval. You can use this for retrieval-augmented generation (RAG) — loading relevant documents into the agent's context before it responds — or for any scenario where an agent needs to find items by semantic similarity rather than exact match.
+
+## How it works
+
+When you call `Storage.upsert`, the framework runs `createIndex` on the item, calls `createEmbedding` on the resulting text, and stores the vector alongside the item. When you call `Storage.take`, it embeds the search query and returns the `total` most similar items whose similarity score is at or above the optional `score` threshold.
+
+## Registering an embedding
+
+Register an embedding before any storage that uses it. Call `addEmbedding` with an `IEmbeddingSchema`:
+
+```typescript
+import { addEmbedding } from "agent-swarm-kit";
+import { Ollama } from "ollama";
+import { tidy, tensor1d, sum, mul, norm, div } from "@tensorflow/tfjs";
+
+const ollama = new Ollama();
+
+const NOMIC_EMBEDDING = addEmbedding({
+  embeddingName: "nomic-embedding",
+  createEmbedding: async (text) => {
+    const { embedding } = await ollama.embeddings({
+      model: "nomic-embed-text",
+      prompt: text,
+    });
+    return embedding;
+  },
+  calculateSimilarity: (a, b) => {
+    return tidy(() => {
+      const tensorA = tensor1d(a);
+      const tensorB = tensor1d(b);
+      const dotProduct = sum(mul(tensorA, tensorB));
+      const normA = norm(tensorA);
+      const normB = norm(tensorB);
+      const cosineData = div(dotProduct, mul(normA, normB)).dataSync();
+      return cosineData[0];
+    });
+  },
+});
+```
+
+<ParamField path="embeddingName" type="string" required>
+  Unique name for the embedding. Pass this to `addStorage`'s `embedding` field.
+</ParamField>
+
+<ParamField path="createEmbedding" type="(text, embeddingName) => Promise<number[]>" required>
+  Converts a string to a vector (array of numbers). Called when indexing new items and when executing a search query.
+</ParamField>
+
+<ParamField path="calculateSimilarity" type="(a, b) => Promise<number>" required>
+  Computes the similarity between two vectors. Return a value between 0 and 1 — cosine similarity is the standard choice.
+</ParamField>
+
+<ParamField path="persist" type="boolean">
+  When `true`, computed embeddings are cached on disk. Use `writeEmbeddingCache` and `readEmbeddingCache` to implement the cache backend. Avoids recomputing vectors for unchanged content across server restarts.
+</ParamField>
+
+<ParamField path="writeEmbeddingCache" type="(embeddings, embeddingName, stringHash) => void | Promise<void>">
+  Stores the vector for a given string hash. Only required when `persist` is `true`.
+</ParamField>
+
+<ParamField path="readEmbeddingCache" type="(embeddingName, stringHash) => number[] | null | Promise<number[] | null>">
+  Retrieves a cached vector. Return `null` if no cache entry exists.
+</ParamField>
+
+<ParamField path="callbacks" type="Partial<IEmbeddingCallbacks>">
+  Lifecycle hooks `onCreate` and `onCompare` for logging embedding creation and similarity comparisons.
+</ParamField>
+
+## Registering a storage
+
+Call `addStorage` to create a storage backed by your embedding:
+
+```typescript
+import { addStorage } from "agent-swarm-kit";
+import { readFileSync } from "fs";
+
+interface PhoneModel {
+  id: number;
+  title: string;
+  description: string;
+  diagonal: number;
+}
+
+const TEST_STORAGE = addStorage<PhoneModel>({
+  storageName: "phone-storage",
+  embedding: NOMIC_EMBEDDING,
+  createIndex: ({ description }) => description,
+  getData: () => JSON.parse(readFileSync("./data.json", "utf8")).slice(0, 100),
+});
+```
+
+<ParamField path="storageName" type="string" required>
+  Unique name for the storage. Pass this to `addAgent`'s `storages` array.
+</ParamField>
+
+<ParamField path="embedding" type="string" required>
+  Name of the embedding registered with `addEmbedding`.
+</ParamField>
+
+<ParamField path="createIndex" type="(item) => string | Record<string, string> | Promise<string | Record<string, string>>" required>
+  Derives the text that will be embedded for each item. For simple cases return a single string. For multi-field indexing return a record where each key is a field name and each value is the text to embed for that field.
+</ParamField>
+
+<ParamField path="getData" type="(clientId, storageName, defaultValue) => T[] | Promise<T[]>">
+  Provides the initial data loaded when the storage is first initialised for a client. Use this to seed the storage from a file, database, or API call.
+</ParamField>
+
+<ParamField path="getDefaultData" type="(clientId, storageName) => T[] | Promise<T[]>">
+  Similar to `getData` but called specifically for the default value in persistence logic. Use when you want different initialisation behaviour per client.
+</ParamField>
+
+<ParamField path="setData" type="(data, clientId, storageName) => void | Promise<void>">
+  Called whenever the storage is updated (`upsert` or `remove`). Use this to persist changes to a database or file system.
+</ParamField>
+
+<ParamField path="persist" type="boolean">
+  When `true`, the framework calls `getData` on init and `setData` on every mutation. Requires both to be implemented.
+</ParamField>
+
+<ParamField path="shared" type="boolean">
+  When `true`, all clients share one storage instance. See [SharedStorage](#sharedstorageutils) below.
+</ParamField>
+
+<ParamField path="callbacks" type="Partial<IStorageCallbacks>">
+  Lifecycle hooks: `onInit`, `onDispose`, `onUpdate`, and `onSearch`.
+</ParamField>
+
+## Storage utility methods
+
+Use the `Storage` singleton inside tool calls and other agent code to manipulate per-client storage:
+
+### take — similarity search
+
+```typescript
+import { Storage } from "agent-swarm-kit";
+
+const phones = await Storage.take<PhoneModel>({
+  search: "8 inch phone",
+  total: 5,
+  score: 0.68,
+  clientId,
+  agentName: "sales-agent",
+  storageName: "phone-storage",
+});
+```
+
+- `search` — the query text, embedded at query time
+- `total` — maximum number of results to return
+- `score` — minimum similarity threshold (0–1). Items below this score are excluded. Omit to return all results up to `total`.
+- `clientId`, `agentName`, `storageName` — identify the session and storage
+
+### upsert — insert or update
+
+```typescript
+await Storage.upsert<PhoneModel>({
+  item: { id: 42, title: "Galaxy S24", description: "6.2 inch OLED", diagonal: 6.2 },
+  clientId,
+  agentName: "sales-agent",
+  storageName: "phone-storage",
+});
+```
+
+If an item with the same `id` already exists it is replaced. The embedding is recomputed from the new `createIndex` output.
+
+### remove — delete by ID
+
+```typescript
+await Storage.remove({
+  itemId: 42,
+  clientId,
+  agentName: "sales-agent",
+  storageName: "phone-storage",
+});
+```
+
+### list — enumerate all items
+
+```typescript
+const allPhones = await Storage.list<PhoneModel>({
+  clientId,
+  agentName: "sales-agent",
+  storageName: "phone-storage",
+  filter: (phone) => phone.diagonal >= 6,
+});
+```
+
+Pass an optional `filter` predicate to limit results without running a similarity search.
+
+### get — retrieve by ID
+
+```typescript
+const phone = await Storage.get<PhoneModel>({
+  itemId: 42,
+  clientId,
+  agentName: "sales-agent",
+  storageName: "phone-storage",
+});
+```
+
+Returns `null` if no item with that ID exists.
+
+### clear — delete all items
+
+```typescript
+await Storage.clear({
+  clientId,
+  agentName: "sales-agent",
+  storageName: "phone-storage",
+});
+```
+
+## SharedStorageUtils
+
+`SharedStorage` exposes the same methods (`take`, `upsert`, `remove`, `get`, `list`, `clear`) but operates on a single storage instance shared across all clients. Use it when you have read-only reference data (product catalogue, knowledge base) that does not vary per user.
+
+Register the storage with `shared: true`:
+
+```typescript
+addStorage({
+  storageName: "product-catalogue",
+  shared: true,
+  embedding: NOMIC_EMBEDDING,
+  createIndex: ({ title, description }) => `${title} ${description}`,
+  getData: () => loadProductCatalogue(),
+});
+```
+
+Then access it with `SharedStorage`:
+
+```typescript
+import { SharedStorage } from "agent-swarm-kit";
+
+const results = await SharedStorage.take<Product>({
+  search: "wireless headphones",
+  total: 3,
+  storageName: "product-catalogue",
+});
+```
+
+<Note>
+  `SharedStorage` methods do not accept `clientId` or `agentName` — the shared instance is not tied to a session. `Storage` methods require both and will throw if the storage is not listed in the agent's `storages` array.
+</Note>
+
+## Complete RAG example
+
+This is the full vector search setup from the README, using `nomic-embed-text` via Ollama:
+
+```typescript
+import {
+  addAgent,
+  addCompletion,
+  addEmbedding,
+  addStorage,
+  addSwarm,
+  session,
+  Storage,
+  Adapter,
+} from "agent-swarm-kit";
+import { Ollama } from "ollama";
+import { tidy, tensor1d, sum, mul, norm, div } from "@tensorflow/tfjs";
+import { readFileSync } from "fs";
+
+const ollama = new Ollama();
+
+const NOMIC_EMBEDDING = addEmbedding({
+  embeddingName: "nomic-embedding",
+  createEmbedding: async (text) => {
+    const { embedding } = await ollama.embeddings({ model: "nomic-embed-text", prompt: text });
+    return embedding;
+  },
+  calculateSimilarity: (a, b) => {
+    return tidy(() => {
+      const tensorA = tensor1d(a);
+      const tensorB = tensor1d(b);
+      const dotProduct = sum(mul(tensorA, tensorB));
+      const normA = norm(tensorA);
+      const normB = norm(tensorB);
+      return div(dotProduct, mul(normA, normB)).dataSync()[0];
+    });
+  },
+});
+
+const TEST_STORAGE = addStorage({
+  storageName: "test-storage",
+  embedding: NOMIC_EMBEDDING,
+  createIndex: ({ description }) => description,
+  getData: () => JSON.parse(readFileSync("./data.json", "utf8")).slice(0, 100),
+});
+
+const TEST_COMPLETION = addCompletion({
+  completionName: "ollama-completion",
+  getCompletion: Adapter.fromOllama(ollama, "nemotron-mini:4b"),
+});
+
+const TEST_AGENT = addAgent({
+  agentName: "test-agent",
+  completion: TEST_COMPLETION,
+  prompt: "You are a product search assistant. Use the storage to find relevant products.",
+  storages: [TEST_STORAGE],
+});
+
+const TEST_SWARM = addSwarm({
+  swarmName: "test-swarm",
+  agentList: [TEST_AGENT],
+  defaultAgent: TEST_AGENT,
+});
+
+// Start a session
+const { complete } = session("client-123", TEST_SWARM);
+
+// Run a vector search from a tool
+const phones = await Storage.take({
+  search: "8 inch phone",
+  total: 1,
+  score: 0.68,
+  clientId: "client-123",
+  agentName: "test-agent",
+  storageName: "test-storage",
+});
+```

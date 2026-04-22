@@ -1,0 +1,285 @@
+---
+title: "Persist classes for durable data storage"
+description: "The Persist hierarchy provides file-based durable storage for state, vector data, memory, swarm navigation, alive status, policies, and embedding caches."
+---
+
+The `Persist` module provides a layered file-system persistence infrastructure. At the base is `PersistBase`, which reads and writes JSON files inside a directory. Specialised subclasses (`PersistList`, and a set of utility classes) build higher-level operations on top. Each domain—state, storage, memory, swarm, alive status, policies, embeddings—has a corresponding `PersistXxxUtils` class with a thin control interface that accepts a custom adapter constructor, letting you replace the default file-system backend with Redis, SQLite, or any other store.
+
+## PersistBase
+
+`PersistBase` is the foundational class. Each instance manages one directory (`./dump/agent/<entityName>/`). Files are written atomically to prevent corruption.
+
+```typescript
+class PersistBase<EntityName extends string = string> implements IPersistBase {
+  constructor(entityName: EntityName, baseDir?: string)
+
+  waitForInit(initial: boolean): Promise<void>
+  readValue<T extends IEntity = IEntity>(entityId: EntityId): Promise<T>
+  writeValue<T extends IEntity = IEntity>(entityId: EntityId, entity: T): Promise<void>
+  hasValue(entityId: EntityId): Promise<boolean>
+  removeValue(entityId: EntityId): Promise<void>
+  removeAll(): Promise<void>
+  getCount(): Promise<number>
+  values<T extends IEntity = IEntity>(): AsyncGenerator<T>
+  keys(): AsyncGenerator<EntityId>
+  filter<T extends IEntity = IEntity>(predicate: (value: T) => boolean): AsyncGenerator<T>
+  take<T extends IEntity = IEntity>(total: number, predicate?: (value: T) => boolean): AsyncGenerator<T>
+}
+```
+
+The constructor takes:
+- `entityName` — becomes the subdirectory name under `baseDir`.
+- `baseDir` — defaults to `join(process.cwd(), "dump/agent")`.
+
+`waitForInit` creates the directory if it does not exist and removes any corrupt (non-parseable) JSON files. It runs only once per instance (memoised with `singleshot`).
+
+`PersistBase` is marked `makeExtendable` so you can subclass it at runtime.
+
+## PersistList
+
+`PersistList` extends `PersistBase` with ordered queue semantics. Items are stored with auto-incrementing numeric keys.
+
+```typescript
+class PersistList<EntityName extends string = string> extends PersistBase<EntityName> {
+  push<T extends IEntity = IEntity>(entity: T): Promise<void>
+  pop<T extends IEntity = IEntity>(): Promise<T | null>
+}
+```
+
+`push` assigns the next sequential key and writes the entity. `pop` reads and removes the item with the highest key (last-in, first-out). Both operations are serialised with the `queued` decorator to prevent race conditions under concurrent access.
+
+## Utility classes and control interfaces
+
+Each utility class:
+1. Holds a private `PersistBase` factory (defaults to the built-in file implementation).
+2. Exposes a `usePersistXxxAdapter(Ctor)` method to replace that factory.
+3. Provides domain-specific read/write helpers.
+
+### PersistStateUtils / PersistState
+
+Persists per-client state keyed by `StateName` and `clientId`.
+
+```typescript
+class PersistStateUtils {
+  usePersistStateAdapter(Ctor: TPersistBaseCtor<StateName, IPersistStateData>): void
+  setState<T = unknown>(state: T, clientId: string, stateName: StateName): Promise<void>
+  getState<T = unknown>(clientId: string, stateName: StateName, defaultState: T): Promise<T>
+}
+
+export const PersistState: IPersistStateControl  // singleton (control interface)
+export const PersistStateAdapter: PersistStateUtils  // singleton (full access)
+```
+
+Files are stored under `./dump/agent/state/<stateName>/<clientId>.json`.
+
+### PersistStorageUtils / PersistStorage
+
+Persists arrays of `IStorageData` items per client and storage name.
+
+```typescript
+class PersistStorageUtils {
+  usePersistStorageAdapter(Ctor: TPersistBaseCtor<StorageName, IPersistStorageData>): void
+  getData<T extends IStorageData = IStorageData>(
+    clientId: string,
+    storageName: StorageName,
+    defaultValue: T[]
+  ): Promise<T[]>
+  setData<T extends IStorageData = IStorageData>(
+    data: T[],
+    clientId: string,
+    storageName: StorageName
+  ): Promise<void>
+}
+
+export const PersistStorage: IPersistStorageControl
+export const PersistStorageAdapter: PersistStorageUtils
+```
+
+Files are stored under `./dump/agent/storage/<storageName>/<clientId>.json`.
+
+### PersistSwarmUtils / PersistSwarm
+
+Persists active agent and navigation stack per client and swarm.
+
+```typescript
+class PersistSwarmUtils {
+  usePersistActiveAgentAdapter(Ctor: TPersistBaseCtor<SwarmName, IPersistActiveAgentData>): void
+  usePersistNavigationStackAdapter(Ctor: TPersistBaseCtor<SwarmName, IPersistNavigationStackData>): void
+
+  getActiveAgent(clientId: string, swarmName: SwarmName, defaultAgent: AgentName): Promise<AgentName>
+  setActiveAgent(clientId: string, agentName: AgentName, swarmName: SwarmName): Promise<void>
+
+  getNavigationStack(clientId: string, swarmName: SwarmName): Promise<AgentName[]>
+  setNavigationStack(clientId: string, agentStack: AgentName[], swarmName: SwarmName): Promise<void>
+}
+
+export const PersistSwarm: IPersistSwarmControl
+export const PersistSwarmAdapter: PersistSwarmUtils
+```
+
+Active agent data is under `./dump/agent/swarm/active_agent/`. Navigation stacks are under `./dump/agent/swarm/navigation_stack/`.
+
+### PersistMemoryUtils / PersistMemory
+
+Persists session memory (the object returned by `Schema.readSessionMemory` / `Schema.writeSessionMemory`) per client.
+
+```typescript
+class PersistMemoryUtils {
+  usePersistMemoryAdapter(Ctor: TPersistBaseCtor<SessionId, IPersistMemoryData>): void
+  setMemory<T = unknown>(data: T, clientId: string): Promise<void>
+  getMemory<T = unknown>(clientId: string, defaultState: T): Promise<T>
+  dispose(clientId: string): void
+}
+
+export const PersistMemory: IPersistMemoryControl
+export const PersistMemoryAdapter: PersistMemoryUtils
+```
+
+Files are stored under `./dump/agent/memory/<clientId>/<clientId>.json`.
+
+### PersistAliveUtils / PersistAlive
+
+Tracks online/offline status per client within a swarm. On first initialisation all existing entries are reset to `online: false`.
+
+```typescript
+class PersistAliveUtils {
+  usePersistAliveAdapter(Ctor: TPersistBaseCtor<SwarmName, IPersistAliveData>): void
+  markOnline(clientId: string, swarmName: SwarmName): Promise<void>
+  markOffline(clientId: string, swarmName: SwarmName): Promise<void>
+  getOnline(clientId: string, swarmName: SwarmName): Promise<boolean>
+}
+
+export const PersistAlive: IPersistAliveControl
+export const PersistAliveAdapter: PersistAliveUtils
+```
+
+Files are stored under `./dump/agent/alive/<swarmName>/<clientId>.json`.
+
+### PersistPolicyUtils / PersistPolicy
+
+Persists the list of banned session IDs per policy and swarm.
+
+```typescript
+class PersistPolicyUtils {
+  usePersistPolicyAdapter(Ctor: TPersistBaseCtor<SwarmName, IPersistPolicyData>): void
+  getBannedClients(
+    policyName: PolicyName,
+    swarmName: SwarmName,
+    defaultValue?: SessionId[]
+  ): Promise<SessionId[]>
+  setBannedClients(
+    bannedClients: SessionId[],
+    policyName: PolicyName,
+    swarmName: SwarmName
+  ): Promise<void>
+}
+
+export const PersistPolicy: IPersistPolicyControl
+export const PersistPolicyAdapter: PersistPolicyUtils
+```
+
+Files are stored under `./dump/agent/policy/<swarmName>/<policyName>.json`.
+
+### PersistEmbeddingUtils / PersistEmbedding
+
+Caches computed embedding vectors keyed by a string hash. Activated by setting `CC_PERSIST_EMBEDDING_CACHE: true` in `setConfig`.
+
+```typescript
+class PersistEmbeddingUtils {
+  usePersistEmbeddingAdapter(Ctor: TPersistBaseCtor<SwarmName, IPersistEmbeddingData>): void
+  readEmbeddingCache(embeddingName: EmbeddingName, stringHash: string): Promise<number[] | null>
+  writeEmbeddingCache(
+    embeddings: number[],
+    embeddingName: EmbeddingName,
+    stringHash: string
+  ): Promise<void>
+}
+
+export const PersistEmbedding: IPersistEmbeddingControl
+export const PersistEmbeddingAdapter: PersistEmbeddingUtils
+```
+
+Files are stored under `./dump/agent/embedding/<embeddingName>/<stringHash>.json`.
+
+---
+
+## Implementing a custom backend adapter
+
+To swap the file-system backend for another store (Redis, SQLite, in-memory, etc.), extend `PersistBase` and override `waitForInit`, `readValue`, `writeValue`, and `hasValue`. Then pass the subclass constructor to the relevant `usePersistXxxAdapter` method.
+
+The example below shows a minimal in-memory adapter for `PersistStateUtils`:
+
+```typescript
+import {
+  PersistBase,
+  IPersistStateData,
+  PersistState,
+  PersistStateAdapter,
+} from "agent-swarm-kit";
+import { StateName } from "agent-swarm-kit";
+
+class MemoryPersistState extends PersistBase<StateName> {
+  private store = new Map<string, string>();
+
+  async waitForInit(_initial: boolean): Promise<void> {
+    // No-op for in-memory
+  }
+
+  async readValue<T>(entityId: string | number): Promise<T> {
+    const raw = this.store.get(String(entityId));
+    if (!raw) throw new Error(`Entity ${entityId} not found`);
+    return JSON.parse(raw) as T;
+  }
+
+  async writeValue<T>(entityId: string | number, entity: T): Promise<void> {
+    this.store.set(String(entityId), JSON.stringify(entity));
+  }
+
+  async hasValue(entityId: string | number): Promise<boolean> {
+    return this.store.has(String(entityId));
+  }
+}
+
+// Register before the swarm starts
+PersistStateAdapter.usePersistStateAdapter(MemoryPersistState);
+```
+
+The same pattern applies to all other utility classes. For a Redis-backed implementation, replace `Map` with `redis.get` / `redis.set` calls in `readValue` and `writeValue`.
+
+---
+
+## Logger adapters
+
+`Logger` exposes two methods for directing log output:
+
+```typescript
+import { Logger, LoggerInstance } from "agent-swarm-kit";
+import { createLogger } from "pinolog";
+
+// Route each client's logs to a separate file
+Logger.useClientAdapter(
+  class extends LoggerInstance {
+    readonly logger = createLogger(`${this.clientId}.log`, "logs/chat");
+
+    log(topic: string, ...args: any[]): void {
+      this.logger.log(topic, ...args);
+    }
+
+    dispose(): void {
+      this.logger.destroy();
+    }
+  }
+);
+
+// Route all common logs to a single rotating file
+const commonLogger = createLogger("debug.log");
+Logger.useCommonAdapter({
+  log: (...args) => commonLogger.log(...args),
+  debug: () => {},
+  info: () => {},
+});
+```
+
+`Logger.useClientAdapter(Ctor)` replaces the per-client `LoggerInstance` constructor. The subclass receives `clientId` and `callbacks` in its constructor and the `log`, `debug`, `info`, and `dispose` methods are called by the framework.
+
+`Logger.useCommonAdapter(logger)` replaces the shared `loggerService` used for system-level logs. The adapter must implement `{ log, debug, info }`.

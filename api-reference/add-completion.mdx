@@ -1,0 +1,118 @@
+---
+title: "addCompletion — register an LLM completion"
+description: "Register a completion backend—OpenAI, Ollama, LM Studio, or any custom adapter—that agents use to generate model responses at runtime."
+---
+
+`addCompletion` registers a completion engine in the global completion registry. An agent's `completion` field must reference a name registered through this function. The `getCompletion` callback is the integration point between the swarm and any LLM provider: it receives a fully-assembled message array with tool schemas and must return the model's response as an `ISwarmMessage`.
+
+## Signature
+
+```typescript
+function addCompletion<
+  Message extends IBaseMessage<any> = IBaseMessage<string>,
+  Args extends IBaseCompletionArgs<IBaseMessage<string>> = IBaseCompletionArgs<Message>
+>(completionSchema: ICompletionSchema<Message, Args>): CompletionName
+```
+
+## Parameters
+
+<ParamField path="completionSchema" type="ICompletionSchema<Message, Args>" required>
+  Configuration object for the completion engine.
+
+  <ParamField path="completionName" type="CompletionName" required>
+    Unique string identifier for this completion engine. Referenced by agents via their `completion` field.
+  </ParamField>
+
+  <ParamField path="getCompletion" type="(args: Args) => Promise<Message>" required>
+    The core integration function. Receives completion arguments (including the message history, tools, and model parameters) and must return a `Message` object representing the model's response. Map provider-specific responses to `ISwarmMessage` inside this function.
+  </ParamField>
+
+  <ParamField path="json" type="boolean">
+    When `true`, signals that this completion is used for JSON structured-output (outline) requests. The swarm passes a different argument shape for outline completions.
+  </ParamField>
+
+  <ParamField path="flags" type="string[]">
+    Model-level flags forwarded to the provider. For example, `["/no_think"]` for `lmstudio-community/Qwen3-32B-GGUF` to suppress chain-of-thought tokens.
+  </ParamField>
+
+  <ParamField path="callbacks" type="Partial<ICompletionCallbacks<Message, Args>>">
+    Lifecycle hooks for completion events. Available hook: `onComplete(args, output)` — called after each successful completion.
+  </ParamField>
+</ParamField>
+
+## Returns
+
+<ResponseField name="CompletionName" type="string" required>
+  The `completionName` value from the provided schema. Assign this to an agent's `completion` field to wire the agent to this LLM backend.
+</ResponseField>
+
+## Example
+
+### OpenAI
+
+```typescript
+import { addCompletion } from "agent-swarm-kit";
+import OpenAI from "openai";
+
+const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+const OPENAI_COMPLETION = addCompletion({
+  completionName: "openai_gpt4o",
+  getCompletion: async ({ messages, tools }) => {
+    const response = await client.chat.completions.create({
+      model: "gpt-4o",
+      messages,
+      tools: tools?.length ? tools : undefined,
+    });
+    return response.choices[0].message;
+  },
+  callbacks: {
+    onComplete: (args, output) => {
+      console.log("Completion finished. Tokens used:", args.messages.length);
+    },
+  },
+});
+```
+
+### Ollama
+
+```typescript
+import { addCompletion } from "agent-swarm-kit";
+import { Ollama } from "ollama";
+
+const ollama = new Ollama({ host: "http://localhost:11434" });
+
+const OLLAMA_COMPLETION = addCompletion({
+  completionName: "ollama_llama3",
+  getCompletion: async ({ messages, tools }) => {
+    const response = await ollama.chat({
+      model: "llama3.1",
+      messages,
+      tools: tools?.length ? tools : undefined,
+    });
+    return response.message;
+  },
+});
+```
+
+### JSON structured-output completion (for outlines)
+
+```typescript
+import { addCompletion } from "agent-swarm-kit";
+import OpenAI from "openai";
+
+const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+const JSON_COMPLETION = addCompletion({
+  completionName: "openai_json",
+  json: true,
+  getCompletion: async ({ messages, response_format }) => {
+    const response = await client.chat.completions.create({
+      model: "gpt-4o-mini",
+      messages,
+      response_format,
+    });
+    return response.choices[0].message;
+  },
+});
+```

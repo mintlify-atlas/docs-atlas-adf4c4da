@@ -1,80 +1,274 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Get started with Agent Swarm Kit"
+description: "Install Agent Swarm Kit and build a working triage swarm with sales and refund agents. Covers completion setup, tool definition, and session lifecycle."
+keywords: ["agent swarm kit quickstart", "multi-agent typescript", "ollama agents", "openai swarm"]
 ---
 
-## Get started in three steps
+This guide walks you through building a triage swarm that routes users to a sales agent or a refund agent based on their request. By the end you will have a working TypeScript program that creates agents, registers a navigation tool, assembles a swarm, and processes messages through a session.
 
-Get your documentation site running locally and make your first customization.
+## Prerequisites
 
-### Step 1: Set up your local environment
+- Node.js 18 or later
+- An LLM provider — Ollama running locally or an OpenAI API key
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+## Steps
 
-### Step 2: Deploy your changes
+<Steps>
+  <Step title="Install the package">
+    <CodeGroup>
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+    ```bash npm
+    npm install agent-swarm-kit
+    ```
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+    ```bash yarn
+    yarn add agent-swarm-kit
+    ```
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+    ```bash pnpm
+    pnpm add agent-swarm-kit
+    ```
 
-### Step 3: Go live
+    </CodeGroup>
+  </Step>
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+  <Step title="Create a completion">
+    A completion wraps your LLM provider. Use `Adapter.fromOllama` for a local Ollama model or `Adapter.fromOpenAI` for OpenAI. Both return a `getCompletion` function that agents will use to generate responses.
 
-## Next steps
+    <CodeGroup>
 
-Now that you have your docs running, explore these key features:
+    ```typescript Ollama
+    import { addCompletion, Adapter } from "agent-swarm-kit";
+    import { Ollama } from "ollama";
 
-<CardGroup cols={2}>
+    const ollama = new Ollama({ host: "http://localhost:11434" });
 
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
+    const COMPLETION = addCompletion({
+      completionName: "navigate-completion",
+      getCompletion: Adapter.fromOllama(ollama, "nemotron-mini:4b"),
+    });
+    ```
 
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
+    ```typescript OpenAI
+    import { addCompletion, Adapter } from "agent-swarm-kit";
+    import OpenAI from "openai";
 
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
+    const COMPLETION = addCompletion({
+      completionName: "openai-completion",
+      getCompletion: Adapter.fromOpenAI(
+        new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
+      ),
+    });
+    ```
 
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
+    </CodeGroup>
 
-</CardGroup>
+    `addCompletion` registers the completion by name and returns that name. You pass this name to agents that should use it.
+  </Step>
+
+  <Step title="Define a navigation tool">
+    Tools are functions agents can call. This tool lets any agent hand off the conversation to another agent using `changeAgent` and then continues execution with `execute`.
+
+    ```typescript
+    import { addTool, changeAgent, execute } from "agent-swarm-kit";
+
+    const NAVIGATE_TOOL = addTool({
+      toolName: "navigate-tool",
+      type: "function",
+      call: async (clientId, agentName, { to }) => {
+        await changeAgent(to, clientId);
+        await execute("Navigation complete. Notify the user", clientId);
+      },
+      validate: async () => true,
+      function: {
+        name: "navigate-tool",
+        description: "The tool for navigation between agents",
+        parameters: {
+          type: "object",
+          properties: {
+            to: {
+              type: "string",
+              description: "The target agent name to navigate to",
+            },
+          },
+          required: ["to"],
+        },
+      },
+    });
+    ```
+  </Step>
+
+  <Step title="Register your agents">
+    Each agent has a unique name, a completion, a system prompt, and an optional list of tools. The triage agent's prompt tells it which agents exist so it can choose the right navigation target.
+
+    ```typescript
+    import { addAgent } from "agent-swarm-kit";
+
+    const TRIAGE_AGENT = addAgent({
+      agentName: "triage-agent",
+      completion: COMPLETION,
+      prompt:
+        "You are to triage a users request, and call a tool to transfer to the right agent. " +
+        "There are two agents available: `sales-agent` and `refund-agent`",
+      tools: [NAVIGATE_TOOL],
+    });
+
+    const SALES_AGENT = addAgent({
+      agentName: "sales-agent",
+      completion: COMPLETION,
+      prompt:
+        "You are a sales agent that handles all actions related to placing the order to purchase an item.",
+      tools: [NAVIGATE_TOOL],
+    });
+
+    const REFUND_AGENT = addAgent({
+      agentName: "refund-agent",
+      completion: COMPLETION,
+      prompt:
+        "You are a refund agent that handles all actions related to refunds after a return has been processed.",
+      tools: [NAVIGATE_TOOL],
+    });
+    ```
+  </Step>
+
+  <Step title="Create the swarm">
+    A swarm groups agents together and defines which agent handles new connections by default.
+
+    ```typescript
+    import { addSwarm } from "agent-swarm-kit";
+
+    const SWARM = addSwarm({
+      swarmName: "navigation-swarm",
+      agentList: [TRIAGE_AGENT, SALES_AGENT, REFUND_AGENT],
+      defaultAgent: TRIAGE_AGENT,
+    });
+    ```
+  </Step>
+
+  <Step title="Start a session and send a message">
+    Call `session` with a client identifier and the swarm name. It returns `complete` to process a message and `dispose` to clean up when the conversation ends.
+
+    ```typescript
+    import { session } from "agent-swarm-kit";
+
+    const { complete, dispose } = session("user-123", SWARM);
+
+    const response = await complete("I need a refund on my last order.");
+    console.log(response);
+
+    await dispose();
+    ```
+
+    For a WebSocket server the pattern is the same — create the session on connection, call `complete` on each message, and `dispose` on close:
+
+    ```typescript
+    app.get("/api/v1/session/:clientId", upgradeWebSocket((ctx) => {
+      const clientId = ctx.req.param("clientId");
+      const { complete, dispose } = session(clientId, SWARM);
+
+      return {
+        onMessage: async (event, ws) => {
+          const message = event.data.toString();
+          ws.send(await complete(message));
+        },
+        onClose: async () => {
+          await dispose();
+        },
+      };
+    }));
+    ```
+  </Step>
+</Steps>
+
+## Complete example
+
+The following is the full triage swarm from the steps above assembled into a single file.
+
+```typescript
+import {
+  addAgent,
+  addCompletion,
+  addSwarm,
+  addTool,
+  changeAgent,
+  execute,
+  session,
+  Adapter,
+} from "agent-swarm-kit";
+import { Ollama } from "ollama";
+
+// 1. Completion
+const ollama = new Ollama({ host: "http://localhost:11434" });
+
+const COMPLETION = addCompletion({
+  completionName: "navigate-completion",
+  getCompletion: Adapter.fromOllama(ollama, "nemotron-mini:4b"),
+});
+
+// 2. Navigation tool
+const NAVIGATE_TOOL = addTool({
+  toolName: "navigate-tool",
+  type: "function",
+  call: async (clientId, agentName, { to }) => {
+    await changeAgent(to, clientId);
+    await execute("Navigation complete. Notify the user", clientId);
+  },
+  validate: async () => true,
+  function: {
+    name: "navigate-tool",
+    description: "The tool for navigation between agents",
+    parameters: {
+      type: "object",
+      properties: {
+        to: { type: "string", description: "The target agent name" },
+      },
+      required: ["to"],
+    },
+  },
+});
+
+// 3. Agents
+const TRIAGE_AGENT = addAgent({
+  agentName: "triage-agent",
+  completion: COMPLETION,
+  prompt:
+    "You are to triage a users request, and call a tool to transfer to the right agent. " +
+    "There are two agents available: `sales-agent` and `refund-agent`",
+  tools: [NAVIGATE_TOOL],
+});
+
+const SALES_AGENT = addAgent({
+  agentName: "sales-agent",
+  completion: COMPLETION,
+  prompt:
+    "You are a sales agent that handles all actions related to placing the order to purchase an item.",
+  tools: [NAVIGATE_TOOL],
+});
+
+const REFUND_AGENT = addAgent({
+  agentName: "refund-agent",
+  completion: COMPLETION,
+  prompt:
+    "You are a refund agent that handles all actions related to refunds after a return has been processed.",
+  tools: [NAVIGATE_TOOL],
+});
+
+// 4. Swarm
+const SWARM = addSwarm({
+  swarmName: "navigation-swarm",
+  agentList: [TRIAGE_AGENT, SALES_AGENT, REFUND_AGENT],
+  defaultAgent: TRIAGE_AGENT,
+});
+
+// 5. Session
+const { complete, dispose } = session("user-123", SWARM);
+
+complete("I need a refund!").then(async (response) => {
+  console.log(response);
+  await dispose();
+});
+```
 
 <Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
+  The `addAgent`, `addTool`, `addCompletion`, and `addSwarm` functions all return the registered name as a string. You can pass these strings — or plain string constants from an enum — anywhere a name is expected. This **dependency inversion** pattern means you can declare agents in separate modules and import only their names, not their implementations. Agents are resolved lazily at runtime, so module load order does not matter.
 </Note>

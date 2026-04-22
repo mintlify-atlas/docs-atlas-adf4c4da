@@ -1,0 +1,96 @@
+---
+title: "fork — run isolated background agent tasks"
+description: "Spawn an independent agent session in the background, analogous to POSIX fork. Ideal for heavy computations that must not block the main chat session."
+---
+
+`fork` runs a function inside a temporary, fully isolated agent session. It creates a fresh session, resolves the active agent, calls your function with `(clientId, agentName)`, and then disposes of the session when the function completes. Think of it as the POSIX `fork()` equivalent for agent tasks: the child context is completely independent from the caller's chat session.
+
+```typescript
+function fork<T = any>(
+  runFn: (clientId: string, agentName: AgentName) => Promise<T | void>,
+  options: IScopeOptions
+): Promise<T>
+```
+
+## Parameters
+
+<ParamField path="runFn" type="(clientId: string, agentName: AgentName) => Promise<T | void>" required>
+  The function to execute inside the isolated session. Receives the session's `clientId` and the name of the active agent. Its return value is forwarded as `fork`'s result.
+</ParamField>
+
+<ParamField path="options.clientId" type="string" required>
+  A unique identifier for the background session. Use a random string (e.g., `randomString()`) so it never collides with a real user session.
+</ParamField>
+
+<ParamField path="options.swarmName" type="SwarmName" required>
+  The swarm the background agent belongs to.
+</ParamField>
+
+<ParamField path="options.onError" type="(error: Error) => void">
+  Optional error handler. Called if `runFn` throws. The session is still disposed even when an error occurs.
+</ParamField>
+
+<ResponseField name="result" type="Promise<T>">
+  The value returned by `runFn`, or `null` if it threw and `onError` was provided.
+</ResponseField>
+
+<Warning>
+  `fork` throws immediately if a session for `clientId` already exists. Always pass a fresh unique ID for each background task.
+</Warning>
+
+## BTC report example
+
+The following example is taken from the Binance Candle Chat demo. It generates a background BTC report without interfering with the user's active conversation. The `scope` + `overrideAgent` pattern lets you inject a dynamic system prompt only for this isolated run.
+
+```typescript
+import { fork, scope, overrideAgent } from "agent-swarm-kit";
+import { randomString, ttl } from "functools-kit";
+import { SwarmName } from "../enum/SwarmName";
+import { AgentName } from "../enum/AgentName";
+
+const REPORT_TTL = 30 * 60 * 1_000; // 30 minutes
+
+export class SwingRangeReportPublicService {
+  public getBtcReport = ttl(
+    async () => {
+      return await scope(async () => {
+        // Override the report agent with a dynamic system prompt
+        overrideAgent({
+          agentName: AgentName.ReportAgent,
+          systemDynamic: async () => [
+            `Current date/time: ${new Date().toISOString()}`,
+            "In the report, write the date of every indicator you reference.",
+            "Give priority to the most recent relevant indicator.",
+          ].join("\n"),
+          mcp: [],
+        });
+
+        // Fork a background session and produce the report
+        return await fork(
+          async (clientId, agentName) => {
+            return await this.swingRangeReportPrivateService.getBtcReport(
+              clientId,
+              agentName
+            );
+          },
+          {
+            clientId: `swing-range-report_${randomString()}`,
+            swarmName: SwarmName.ReportSwarm,
+          }
+        );
+      });
+    },
+    { timeout: REPORT_TTL }
+  );
+}
+```
+
+## IScopeOptions
+
+```typescript
+interface IScopeOptions {
+  clientId: string;
+  swarmName: SwarmName;
+  onError?: (error: Error) => void;
+}
+```

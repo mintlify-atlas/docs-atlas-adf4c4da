@@ -1,0 +1,263 @@
+---
+title: "History functions: read conversation history"
+description: "Read the active agent's conversation history for a session. Retrieve the last user or assistant message, filtered views, or the complete raw history array."
+---
+
+History functions give read access to the conversation history stored for an agent session. The history is per-client and scoped to the currently active agent. It rotates at **25 messages**, keeping the most recent entries and discarding older ones.
+
+Only `assistant` and `user` messages are shared across agent switches. `system` and `tool` messages are agent-scoped — each agent sees only those messages relevant to it.
+
+---
+
+## getLastUserMessage
+
+Returns the content of the most recent user message in the session's history, or `null` if no user message exists.
+
+```typescript
+function getLastUserMessage(clientId: string): Promise<string | null>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ResponseField name="result" type="Promise<string | null>">
+  The text content of the last user message, or `null` if none exists.
+</ResponseField>
+
+### Example
+
+```typescript
+import { getLastUserMessage } from "agent-swarm-kit";
+
+const lastMessage = await getLastUserMessage("client-123");
+if (lastMessage) {
+  console.log("User said:", lastMessage);
+}
+```
+
+---
+
+## getLastAssistantMessage
+
+Returns the content of the most recent assistant message in the session's history, or `null` if no assistant message exists.
+
+```typescript
+function getLastAssistantMessage(clientId: string): Promise<string | null>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ResponseField name="result" type="Promise<string | null>">
+  The text content of the last assistant message, or `null` if none exists.
+</ResponseField>
+
+---
+
+## getUserHistory
+
+Returns all history entries where both `role` and `mode` are `"user"`.
+
+```typescript
+function getUserHistory(clientId: string): Promise<ISwarmMessage[]>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ResponseField name="result" type="Promise<ISwarmMessage[]>">
+  An array of message objects representing only the user's messages.
+</ResponseField>
+
+---
+
+## getAssistantHistory
+
+Returns all history entries where `role` is `"assistant"`.
+
+```typescript
+function getAssistantHistory(clientId: string): Promise<ISwarmMessage[]>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ResponseField name="result" type="Promise<ISwarmMessage[]>">
+  An array of message objects representing only the assistant's messages.
+</ResponseField>
+
+---
+
+## getRawHistory
+
+Returns the complete unfiltered history for the active agent in the session, including all roles (`user`, `assistant`, `system`, `tool`).
+
+```typescript
+function getRawHistory(clientId: string): Promise<ISwarmMessage[]>
+```
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ResponseField name="result" type="Promise<ISwarmMessage[]>">
+  A copy of the full raw history array. Modifying this array does not affect the session's stored history.
+</ResponseField>
+
+### Example — inspect the full history for debugging
+
+```typescript
+import { getRawHistory } from "agent-swarm-kit";
+
+const history = await getRawHistory("client-123");
+history.forEach(({ role, content }) => {
+  console.log(`[${role}]`, content?.slice(0, 80));
+});
+```
+
+---
+
+## The 25-message rotating history model
+
+Each client session maintains a single history shared by all agents in the swarm. The history rotates at **25 messages**: when the 26th message is added, the oldest is discarded. This keeps context windows manageable without requiring manual truncation.
+
+The rotation applies to `assistant` and `user` messages only. `system` and `tool` messages are agent-scoped and are not shared across agent switches.
+
+```
+History (max 25 messages, shared across agents)
+┌─────────────────────────────────────────┐
+│ [user]      "I need a refund"           │
+│ [assistant] "Let me help you with that" │
+│ [user]      "Order #12345"              │
+│ [assistant] "Transferring to refund..." │
+│ ...                                     │
+└─────────────────────────────────────────┘
+
+System + tool messages: agent-scoped, not shared
+```
+
+<Note>
+  History functions read from the **currently active agent's** history. If the active agent changes, subsequent calls return the new agent's history view.
+</Note>
+
+---
+
+## Event listener functions
+
+Agent Swarm Kit exposes a set of event listener functions that subscribe to swarm bus events in real time. Each function returns an unsubscribe callback. Pass `"*"` as `clientId` to receive events for all active sessions.
+
+### listenAgentEvent
+
+Subscribes to agent-level events (tool calls, output, resurrection, flush) for a specific client.
+
+```typescript
+function listenAgentEvent(
+  clientId: string,
+  fn: (event: IBusEvent) => void
+): () => void
+```
+
+```typescript
+import { listenAgentEvent } from "agent-swarm-kit";
+
+const unsubscribe = listenAgentEvent("client-123", (event) => {
+  console.log("Agent event:", event.type, event.agentName);
+});
+
+// Stop listening when done
+unsubscribe();
+```
+
+### listenSessionEvent
+
+Subscribes to session-level events (begin/end execution, connection open/close).
+
+```typescript
+function listenSessionEvent(
+  clientId: string,
+  fn: (event: IBusEvent) => void
+): () => void
+```
+
+### listenHistoryEvent
+
+Subscribes to history mutation events (message push, flush) for a client session.
+
+```typescript
+function listenHistoryEvent(
+  clientId: string,
+  fn: (event: IBusEvent) => void
+): () => void
+```
+
+### listenStorageEvent
+
+Subscribes to storage mutation events (upsert, remove, clear) for a specific storage.
+
+```typescript
+function listenStorageEvent(
+  clientId: string,
+  storageName: string,
+  fn: (event: IBusEvent) => void
+): () => void
+```
+
+### listenStateEvent
+
+Subscribes to state change events for a specific state name.
+
+```typescript
+function listenStateEvent(
+  clientId: string,
+  stateName: string,
+  fn: (event: IBusEvent) => void
+): () => void
+```
+
+### listenSwarmEvent
+
+Subscribes to swarm-level events (agent change, policy update) for a client.
+
+```typescript
+function listenSwarmEvent(
+  clientId: string,
+  fn: (event: IBusEvent) => void
+): () => void
+```
+
+### listenPolicyEvent
+
+Subscribes to policy events (ban, unban, validation failure) for a client.
+
+```typescript
+function listenPolicyEvent(
+  clientId: string,
+  fn: (event: IBusEvent) => void
+): () => void
+```
+
+### listenExecutionEvent
+
+Subscribes to execution events (begin, end, performance metrics) for a client.
+
+```typescript
+function listenExecutionEvent(
+  clientId: string,
+  fn: (event: IBusEvent) => void
+): () => void
+```
+
+All listener functions also have a **`Once` variant** (`listenAgentEventOnce`, `listenSessionEventOnce`, etc.) that auto-unsubscribes after the first matching event.
+
+```typescript
+import { listenAgentEventOnce } from "agent-swarm-kit";
+
+// Fire once when the agent produces its first output
+listenAgentEventOnce("client-123", (event) => {
+  console.log("First agent event:", event);
+});
+```

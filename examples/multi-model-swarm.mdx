@@ -1,0 +1,179 @@
+---
+title: "Run multiple LLM models in one swarm"
+description: "Assign different AI models to different agents — mix Ollama, OpenAI, Grok, Cohere, and LM Studio completions and use RoundRobin for API token rotation."
+keywords: ["multi-model", "Adapter", "RoundRobin", "Ollama", "OpenAI", "Grok", "Cohere", "agent-swarm-kit"]
+---
+
+Agent Swarm Kit decouples model selection from agent logic: each agent declares a `completion` name, and the matching `addCompletion` call decides which provider and model backs it. This means a single swarm can route a first message through a lightweight local model for triage, then hand off to a more capable cloud model for domain work—without any change to the routing or tool call code. All provider adapters live under the `Adapter` namespace, and `RoundRobin` handles parallel token rotation for high-throughput scenarios.
+
+## Register completions per provider
+
+Each `addCompletion` call produces a named completion that agents reference by string. Register as many as you need at startup.
+
+<Tabs>
+  <Tab title="Ollama (local)">
+    ```typescript
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+    import { Ollama } from "ollama";
+
+    const ollama = new Ollama({ host: process.env.CC_OLLAMA_HOST });
+
+    addCompletion({
+      completionName: "nemotron_completion",
+      getCompletion: Adapter.fromOllama(ollama, "nemotron-mini:4b"),
+    });
+    ```
+
+    Local Ollama completions have no per-call cost and add no network latency for machines that already run the model. Use them for triage, validation, or any step that does not require frontier reasoning.
+  </Tab>
+  <Tab title="OpenAI (cloud)">
+    ```typescript
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+    import OpenAI from "openai";
+
+    addCompletion({
+      completionName: "openai_completion",
+      getCompletion: Adapter.fromOpenAI(
+        new OpenAI({ apiKey: process.env.CC_OPENAI_API_KEY })
+      ),
+    });
+    ```
+
+    The `fromOpenAI` adapter works with any OpenAI-compatible endpoint, including Azure OpenAI, Together AI, and NVIDIA NIM. Pass a custom `baseURL` in the `OpenAI` constructor to redirect.
+  </Tab>
+  <Tab title="LM Studio / Saiga Yandex GPT">
+    ```typescript
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+    import { OpenAI } from "openai";
+    import { singleshot } from "functools-kit";
+
+    const getOpenAI = singleshot(
+      () => new OpenAI({ baseURL: "http://127.0.0.1:12345/v1", apiKey: "noop" })
+    );
+
+    addCompletion({
+      completionName: "saiga_completion",
+      getCompletion: Adapter.fromLMStudio(getOpenAI(), "saiga_yandexgpt_8b_gguf"),
+    });
+    ```
+
+    `fromLMStudio` wraps the OpenAI-compatible LM Studio API. The `singleshot` helper from `functools-kit` ensures the `OpenAI` client is created only once.
+  </Tab>
+  <Tab title="Cohere with RoundRobin">
+    The [cohere-token-rotate](https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/cohere-token-rotate) demo rotates across multiple Cohere trial API keys using `RoundRobin.create`. Each incoming request is dispatched to the next key in the pool, spreading load evenly.
+
+    ```typescript
+    import { Adapter, addCompletion, RoundRobin } from "agent-swarm-kit";
+    import { CohereClientV2 } from "cohere-ai";
+
+    const getCohere = (token: string) => new CohereClientV2({ token });
+
+    const COHERE_TOKENS = [
+      process.env.COHERE_API_KEY_1!,
+      process.env.COHERE_API_KEY_2!,
+      // ... up to 10 trial keys
+    ];
+
+    addCompletion({
+      completionName: "cohere_completion",
+      getCompletion: RoundRobin.create(COHERE_TOKENS, (apiKey) =>
+        Adapter.fromCohereClientV2(getCohere(apiKey), "command-r-08-2024")
+      ),
+    });
+    ```
+
+    `RoundRobin.create` accepts an array of values and a factory that converts each value into a `getCompletion` function. The same pattern works with OpenAI keys, Grok tokens, or any other credential pool.
+  </Tab>
+</Tabs>
+
+## Assign different completions to different agents
+
+Once completions are registered, assigning them to agents is a single field change. The [binance-candle-chat](https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/binance-candle-chat) swarm uses one OpenAI completion for all agents, but the pattern below shows how to mix models within a single swarm.
+
+```typescript
+import { addAgent, addSwarm } from "agent-swarm-kit";
+
+// Lightweight local model handles initial routing
+addAgent({
+  agentName: "triage_agent",
+  completion: "nemotron_completion",   // fast, cheap, local
+  prompt: "Identify the user's cryptocurrency of interest and route to the correct trader agent.",
+  tools: [
+    "navigate_to_btc_trader_tool",
+    "navigate_to_eth_trader_tool",
+  ],
+});
+
+// Capable cloud model handles domain-specific reasoning
+addAgent({
+  agentName: "btc_trader_agent",
+  completion: "openai_completion",     // stronger reasoning for trading
+  prompt: "You are a Bitcoin AI trader specializing in long-term investments.",
+  tools: [
+    "calculate_buy_price_quantity_tool",
+    "calculate_sell_price_quantity_tool",
+    "calculate_market_trend_tool",
+  ],
+  storages: ["order_storage"],
+});
+
+addAgent({
+  agentName: "eth_trader_agent",
+  completion: "openai_completion",
+  prompt: "You are an Ethereum AI trader specializing in long-term investments.",
+  tools: [
+    "calculate_buy_price_quantity_tool",
+    "calculate_sell_price_quantity_tool",
+    "calculate_market_trend_tool",
+  ],
+  storages: ["order_storage"],
+});
+
+addSwarm({
+  swarmName: "trading_swarm",
+  agentList: ["triage_agent", "btc_trader_agent", "eth_trader_agent"],
+  defaultAgent: "triage_agent",
+});
+```
+
+The swarm always starts with `triage_agent`. After `changeToAgent` switches the active agent, subsequent messages go to the specialist, which uses a different completion under the hood.
+
+## Available adapters
+
+| Adapter | Provider |
+|---------|----------|
+| `Adapter.fromOpenAI(client)` | OpenAI, Azure OpenAI, any OpenAI-compatible endpoint |
+| `Adapter.fromOllama(client, model)` | Ollama (local) |
+| `Adapter.fromLMStudio(client, model)` | LM Studio (local) |
+| `Adapter.fromCohereClientV2(client, model)` | Cohere |
+| `Adapter.fromGrok(client)` | xAI Grok |
+
+All adapters return a `getCompletion` function with the same signature, so swapping providers requires only changing the `addCompletion` call—no agent or tool code needs to change.
+
+<Tip>
+  During development, replace any `addCompletion` with a mock that returns canned responses. This lets you test agent routing, tool calls, and navigation logic without making real API calls or running a local model.
+
+  ```typescript
+  addCompletion({
+    completionName: "openai_completion",
+    getCompletion: async ({ messages }) => {
+      // Return a fixed tool call to test navigation
+      return {
+        role: "assistant",
+        tool_calls: [
+          {
+            id: "mock-1",
+            type: "function",
+            function: {
+              name: "navigate_to_btc_trader_tool",
+              arguments: JSON.stringify({ context: "user wants to buy BTC" }),
+            },
+          },
+        ],
+      };
+    },
+  });
+  ```
+
+  The library's own [test suite](https://github.com/tripolskypetr/agent-swarm-kit/tree/master/test) uses this pattern extensively.
+</Tip>

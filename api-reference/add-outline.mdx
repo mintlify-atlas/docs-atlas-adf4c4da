@@ -1,0 +1,159 @@
+---
+title: "addOutline — structured JSON output schema"
+description: "Register a named outline that drives a completion toward a validated JSON shape, with retry logic and lifecycle callbacks for structured data extraction."
+---
+
+`addOutline` registers a structured-output schema in the global outline registry. An outline pairs a completion engine (typically configured with `json: true`) with a JSON Schema `format`, a history-building function, and an optional set of validations. At runtime, call `json(outlineName, ...params)` to execute the outline: the swarm loops through attempts, building message history, requesting a completion, parsing the JSON, running validations, and retrying up to `maxAttempts` if any validation fails.
+
+## Signature
+
+```typescript
+function addOutline<
+  Data extends IOutlineData = IOutlineData,
+  Params extends IOutlineParam[] = IOutlineParam[]
+>(outlineSchema: IOutlineSchema<Data, Params>): OutlineName
+```
+
+## Parameters
+
+<ParamField path="outlineSchema" type="IOutlineSchema<Data, Params>" required>
+  Configuration object for the outline. `Data` is the TypeScript type of the parsed JSON result; `Params` is a tuple of additional arguments passed to `getOutlineHistory`.
+
+  <ParamField path="outlineName" type="OutlineName" required>
+    Unique string identifier for this outline within the system.
+  </ParamField>
+
+  <ParamField path="completion" type="CompletionName" required>
+    Name of the completion engine (registered with `addCompletion`, typically with `json: true`) used to generate JSON responses.
+  </ParamField>
+
+  <ParamField path="format" type="IOutlineFormat" required>
+    The JSON Schema or object format definition describing the expected output shape. Passed directly to the completion engine as the `response_format` parameter. Accepts either an `IOutlineSchemaFormat` (with a `json_schema` key) or an `IOutlineObjectFormat` (with `type`, `required`, and `properties`).
+  </ParamField>
+
+  <ParamField path="getOutlineHistory" type="(arg: IOutlineArgs, ...params: Params) => Promise<void>" required>
+    Builds the message history for each attempt. Receives an `IOutlineArgs` object (with `attempt`, `format`, `history`, and `resultId` fields) and any additional spread `params` passed to `json()`. Call `arg.history.push(...)` inside this function to add user, system, or assistant messages.
+  </ParamField>
+
+  <ParamField path="prompt" type="string | ((outlineName: OutlineName) => string | Promise<string>)">
+    Static or dynamic prompt prepended to the message history. Use as an alternative to, or in combination with, `getOutlineHistory`.
+  </ParamField>
+
+  <ParamField path="system" type="string[] | ((outlineName: OutlineName) => string[] | Promise<string[]>)">
+    System prompt(s) providing context or constraints to the model. Accepts a static array or a dynamic factory.
+  </ParamField>
+
+  <ParamField path="validations" type="(IOutlineValidation<Data> | IOutlineValidationFn<Data>)[]">
+    Array of validation functions or configuration objects applied to each parsed result. A validation function receives `IOutlineValidationArgs` (which extends `IOutlineArgs` with the `data` field). Throw an error inside a validation to mark the attempt as invalid and trigger a retry.
+  </ParamField>
+
+  <ParamField path="maxAttempts" type="number">
+    Maximum number of retry attempts when validations fail. Defaults to the library's global setting.
+  </ParamField>
+
+  <ParamField path="callbacks" type="IOutlineCallbacks<Data, Params>">
+    Lifecycle hooks. Available hooks: `onAttempt(args)`, `onDocument(result)`, `onValidDocument(result)`, `onInvalidDocument(result)`.
+  </ParamField>
+
+  <ParamField path="docDescription" type="string">
+    Human-readable description for documentation and tooling introspection.
+  </ParamField>
+</ParamField>
+
+## Returns
+
+<ResponseField name="OutlineName" type="string" required>
+  The `outlineName` value from the provided schema. Pass this to the `json` function at runtime to execute the outline and receive a typed `IOutlineResult<Data>`.
+</ResponseField>
+
+## Example
+
+```typescript
+import { addOutline, addCompletion, json } from "agent-swarm-kit";
+
+// 1. Register a JSON-capable completion
+addCompletion({
+  completionName: "openai_json",
+  json: true,
+  getCompletion: async ({ messages, response_format }) => {
+    const response = await openai.chat.completions.create({
+      model: "gpt-4o-mini",
+      messages,
+      response_format,
+    });
+    return response.choices[0].message;
+  },
+});
+
+// 2. Define the expected output shape
+interface SentimentResult {
+  sentiment: "positive" | "neutral" | "negative";
+  score: number;
+  summary: string;
+}
+
+// 3. Register the outline
+const SENTIMENT_OUTLINE = addOutline<SentimentResult, [userMessage: string]>({
+  outlineName: "sentiment_analysis",
+  completion: "openai_json",
+
+  format: {
+    type: "object",
+    required: ["sentiment", "score", "summary"],
+    properties: {
+      sentiment: {
+        type: "string",
+        enum: ["positive", "neutral", "negative"],
+        description: "Overall sentiment classification.",
+      },
+      score: {
+        type: "number",
+        description: "Sentiment intensity from -1.0 (most negative) to 1.0 (most positive).",
+      },
+      summary: {
+        type: "string",
+        description: "One-sentence summary of the sentiment.",
+      },
+    },
+  },
+
+  getOutlineHistory: async (arg, userMessage) => {
+    await arg.history.push({
+      role: "user",
+      content: `Analyze the sentiment of the following text:\n\n"${userMessage}"`,
+    });
+  },
+
+  validations: [
+    {
+      docDescription: "Ensure score is within the valid range.",
+      validate: ({ data }) => {
+        if (data.score < -1 || data.score > 1) {
+          throw new Error(`Score ${data.score} is out of range [-1, 1].`);
+        }
+      },
+    },
+  ],
+
+  maxAttempts: 3,
+
+  callbacks: {
+    onValidDocument: ({ data }) => {
+      console.log("Valid sentiment result:", data);
+    },
+    onInvalidDocument: ({ error, attempt }) => {
+      console.warn(`Attempt ${attempt} invalid: ${error}`);
+    },
+  },
+
+  docDescription: "Classifies text sentiment with a numeric score and short summary.",
+});
+
+// 4. Execute at runtime
+const result = await json(SENTIMENT_OUTLINE, "I absolutely love this product!");
+
+if (result.isValid && result.data) {
+  console.log(result.data.sentiment); // "positive"
+  console.log(result.data.score);     // e.g. 0.92
+}
+```

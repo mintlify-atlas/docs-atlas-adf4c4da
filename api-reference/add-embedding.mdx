@@ -1,0 +1,101 @@
+---
+title: "addEmbedding — configure vector embeddings"
+description: "Register a named embedding engine with a creation function and similarity metric that vector storage instances use for indexing and semantic search."
+---
+
+`addEmbedding` registers an embedding engine in the global embedding registry. Storage schemas reference an embedding by name to delegate vectorization and similarity calculation. The swarm calls `createEmbedding` when new items are indexed and `calculateSimilarity` when ranking search results. An optional cache layer (`writeEmbeddingCache` / `readEmbeddingCache`) prevents redundant API calls for repeated strings.
+
+## Signature
+
+```typescript
+function addEmbedding(embeddingSchema: IEmbeddingSchema): EmbeddingName
+```
+
+## Parameters
+
+<ParamField path="embeddingSchema" type="IEmbeddingSchema" required>
+  Configuration object for the embedding engine.
+
+  <ParamField path="embeddingName" type="EmbeddingName" required>
+    Unique string identifier for this embedding engine. Referenced by storage schemas via their `embedding` field.
+  </ParamField>
+
+  <ParamField path="createEmbedding" type="(text: string, embeddingName: EmbeddingName) => Promise<Embeddings>" required>
+    Converts a plain-text string into a numeric embedding vector (`number[]`). Called when indexing storage items and when vectorizing search queries.
+  </ParamField>
+
+  <ParamField path="calculateSimilarity" type="(a: Embeddings, b: Embeddings) => Promise<number>" required>
+    Computes the similarity score between two embedding vectors. Returns a number, typically in `[0, 1]`. Cosine similarity is the most common choice.
+  </ParamField>
+
+  <ParamField path="writeEmbeddingCache" type="(embeddings: number[], embeddingName: EmbeddingName, stringHash: string) => Promise<void> | void">
+    Stores a computed embedding vector against a hash of its source string. Implement this to persist the cache to disk or a database and avoid recomputing expensive embeddings on restart.
+  </ParamField>
+
+  <ParamField path="readEmbeddingCache" type="(embeddingName: EmbeddingName, stringHash: string) => Promise<number[] | null> | number[] | null">
+    Retrieves a cached embedding by hash. Return `null` when no cache entry exists; the swarm will then call `createEmbedding` and subsequently call `writeEmbeddingCache` with the result.
+  </ParamField>
+
+  <ParamField path="persist" type="boolean">
+    When `true`, embedding state is included in the swarm's persistence pass.
+  </ParamField>
+
+  <ParamField path="callbacks" type="Partial<IEmbeddingCallbacks>">
+    Lifecycle hooks. Available hooks: `onCreate(text, embeddings, clientId, embeddingName)`, `onCompare(text1, text2, similarity, clientId, embeddingName)`.
+  </ParamField>
+</ParamField>
+
+## Returns
+
+<ResponseField name="EmbeddingName" type="string" required>
+  The `embeddingName` value from the provided schema. Set this as the `embedding` field in a storage schema to link the two together.
+</ResponseField>
+
+## Example
+
+```typescript
+import { addEmbedding } from "agent-swarm-kit";
+import OpenAI from "openai";
+
+const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+// In-memory embedding cache (replace with file/DB for production)
+const embeddingCache = new Map<string, number[]>();
+
+const TEXT_EMBEDDING = addEmbedding({
+  embeddingName: "text_embedding",
+
+  createEmbedding: async (text) => {
+    const response = await client.embeddings.create({
+      model: "text-embedding-3-small",
+      input: text,
+    });
+    return response.data[0].embedding;
+  },
+
+  calculateSimilarity: async (a, b) => {
+    // Cosine similarity
+    const dot = a.reduce((sum, ai, i) => sum + ai * b[i], 0);
+    const magA = Math.sqrt(a.reduce((s, v) => s + v * v, 0));
+    const magB = Math.sqrt(b.reduce((s, v) => s + v * v, 0));
+    return magA && magB ? dot / (magA * magB) : 0;
+  },
+
+  writeEmbeddingCache: (embeddings, embeddingName, stringHash) => {
+    embeddingCache.set(`${embeddingName}:${stringHash}`, embeddings);
+  },
+
+  readEmbeddingCache: (embeddingName, stringHash) => {
+    return embeddingCache.get(`${embeddingName}:${stringHash}`) ?? null;
+  },
+
+  callbacks: {
+    onCreate: (text, embeddings, clientId, embeddingName) => {
+      console.log(`[${embeddingName}] created embedding for "${text.slice(0, 40)}..."`);
+    },
+    onCompare: (text1, text2, similarity) => {
+      console.log(`Similarity: ${similarity.toFixed(4)}`);
+    },
+  },
+});
+```

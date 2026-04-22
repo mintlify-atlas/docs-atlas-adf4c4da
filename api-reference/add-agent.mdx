@@ -1,0 +1,159 @@
+---
+title: "addAgent — register an agent in the swarm"
+description: "Register a named agent with its prompt, completion, tools, states, and lifecycle callbacks so the swarm can route client sessions to it."
+---
+
+`addAgent` registers a new agent in the global agent registry. Every agent that the swarm can navigate to must be declared with this function before any session starts. It validates the schema, persists it in the schema service, and returns the agent's name as a stable reference you can use in `addSwarm`, `dependsOn`, or `changeToAgent` calls.
+
+## Signature
+
+```typescript
+function addAgent(agentSchema: IAgentSchema): AgentName
+```
+
+## Parameters
+
+<ParamField path="agentSchema" type="IAgentSchema" required>
+  Configuration object for the agent. All fields below are properties of this object.
+
+  <ParamField path="agentName" type="AgentName" required>
+    Unique string name for the agent within the swarm. Used as the stable identifier for routing and cross-agent references.
+  </ParamField>
+
+  <ParamField path="completion" type="CompletionName">
+    Name of the completion registered with `addCompletion` that this agent uses to generate responses. Required when the agent is not an operator.
+  </ParamField>
+
+  <ParamField path="prompt" type="string | ((clientId: string, agentName: AgentName) => Promise<string> | string)">
+    Primary prompt guiding the agent's behavior. Accepts a static string or a dynamic async factory that receives the client ID and agent name at runtime.
+  </ParamField>
+
+  <ParamField path="system" type="string | string[]">
+    System prompt(s) prepended to every completion request. Typically used for tool-calling protocols or hard constraints. Alias: `systemStatic`.
+  </ParamField>
+
+  <ParamField path="systemStatic" type="string | string[]">
+    Alias for `system`. Accepts a single string or an array of strings.
+  </ParamField>
+
+  <ParamField path="systemDynamic" type="(clientId: string, agentName: AgentName) => Promise<string | string[]> | string[] | string">
+    Dynamic system prompt factory. Called at runtime so the system context can vary per client or session.
+  </ParamField>
+
+  <ParamField path="tools" type="ToolName[]">
+    Array of tool names (registered with `addTool`) that this agent may call.
+  </ParamField>
+
+  <ParamField path="storages" type="StorageName[]">
+    Array of storage names (registered with `addStorage`) the agent has access to for vector search and persistence.
+  </ParamField>
+
+  <ParamField path="states" type="StateName[]">
+    Array of state names (registered with `addState`) the agent manages.
+  </ParamField>
+
+  <ParamField path="mcp" type="MCPName[]">
+    Array of MCP server names (registered with `addMCP`) the agent can invoke.
+  </ParamField>
+
+  <ParamField path="dependsOn" type="AgentName[]">
+    Other agents this agent can transition to, for example via `changeToAgent`. Enables the validator to check the dependency graph at startup.
+  </ParamField>
+
+  <ParamField path="maxToolCalls" type="number">
+    Maximum number of tool calls allowed per completion cycle. Prevents runaway loops.
+  </ParamField>
+
+  <ParamField path="keepMessages" type="number">
+    Maximum number of messages retained in the history window to control context size.
+  </ParamField>
+
+  <ParamField path="operator" type="boolean">
+    When `true`, marks the agent as a human-operator relay. No `completion` is required; the agent passes messages to a live operator dashboard instead.
+  </ParamField>
+
+  <ParamField path="connectOperator" type="(clientId: string, agentName: AgentName) => (message: string, next: (answer: string) => void) => DisposeFn">
+    Factory that wires the agent into an external operator channel. Returns a subscription disposer.
+  </ParamField>
+
+  <ParamField path="validate" type="(output: string) => Promise<string | null>">
+    Called after the model responds. Return a non-null string to reject the output and trigger a retry with the returned error message.
+  </ParamField>
+
+  <ParamField path="transform" type="(input: string, clientId: string, agentName: AgentName) => Promise<string> | string">
+    Post-processes the raw model output before it reaches the caller. Useful for stripping markup or reformatting.
+  </ParamField>
+
+  <ParamField path="map" type="(message: ISwarmMessage, clientId: string, agentName: AgentName) => Promise<ISwarmMessage> | ISwarmMessage">
+    Maps assistant messages before they are committed. Use this to convert JSON tool-call blobs into the `ISwarmMessage` format for models that don't natively support function calling.
+  </ParamField>
+
+  <ParamField path="mapToolCalls" type="(tool: IToolCall[], clientId: string, agentName: AgentName) => IToolCall[] | Promise<IToolCall[]>">
+    Filters or reorders the tool call list before execution begins.
+  </ParamField>
+
+  <ParamField path="callbacks" type="Partial<IAgentSchemaInternalCallbacks>">
+    Lifecycle hooks for the agent. Available hooks: `onRun`, `onExecute`, `onToolOutput`, `onSystemMessage`, `onDeveloperMessage`, `onToolRequest`, `onToolError`, `onAssistantMessage`, `onUserMessage`, `onFlush`, `onOutput`, `onResurrect`, `onInit`, `onDispose`, `onAfterToolCalls`.
+  </ParamField>
+
+  <ParamField path="docDescription" type="string">
+    Human-readable description used for generated documentation and tooling introspection.
+  </ParamField>
+</ParamField>
+
+## Returns
+
+<ResponseField name="AgentName" type="string" required>
+  The `agentName` value from the provided schema. Use this reference when building swarms, pipelines, or dependent agent lists.
+</ResponseField>
+
+## Example
+
+```typescript
+import { addAgent, addCompletion, addTool, addSwarm } from "agent-swarm-kit";
+
+// Register a triage agent that routes to specialists
+const TRIAGE_AGENT = addAgent({
+  agentName: "triage_agent",
+  completion: "openai_completion",
+  prompt: "You are a triage assistant. Decide which specialist the user needs.",
+  system: [
+    "Always greet the user politely.",
+    "Use the route_to_specialist tool to hand off the conversation.",
+  ],
+  tools: ["route_to_specialist"],
+  dependsOn: ["billing_agent", "support_agent"],
+  maxToolCalls: 5,
+  keepMessages: 20,
+  callbacks: {
+    onExecute: (clientId, agentName, input) => {
+      console.log(`[${agentName}] executing for ${clientId}: ${input}`);
+    },
+    onOutput: (clientId, agentName, output) => {
+      console.log(`[${agentName}] output: ${output}`);
+    },
+  },
+  docDescription: "Top-level routing agent that directs users to the right specialist.",
+});
+
+// Register a billing specialist
+const BILLING_AGENT = addAgent({
+  agentName: "billing_agent",
+  completion: "openai_completion",
+  prompt: "You are a billing specialist. Help users with invoices and payments.",
+  tools: ["lookup_invoice", "process_refund"],
+  validate: async (output) => {
+    if (output.includes("credit card number")) {
+      return "Do not include sensitive payment data in responses.";
+    }
+    return null;
+  },
+  docDescription: "Handles billing inquiries, invoices, and payment processing.",
+});
+
+addSwarm({
+  swarmName: "customer_support_swarm",
+  defaultAgent: TRIAGE_AGENT,
+  agentList: [TRIAGE_AGENT, BILLING_AGENT],
+});
+```

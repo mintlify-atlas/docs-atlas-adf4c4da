@@ -1,122 +1,125 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "Agent Swarm Kit",
+  "theme": "luma",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#6366f1",
+    "light": "#818cf8",
+    "dark": "#4338ca"
   },
-  "favicon": "/favicon.svg",
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/tripolskypetr/agent-swarm-kit"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/tripolskypetr/agent-swarm-kit"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Get Started",
             "pages": [
-              "index",
+              "introduction",
               "quickstart",
-              "development"
+              "core-concepts"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Building Agents",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "guides/agents-and-swarms",
+              "guides/tools",
+              "guides/completions-and-adapters",
+              "guides/storage-and-embeddings",
+              "guides/state-and-compute"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Session Management",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
+              "guides/sessions",
+              "guides/navigation",
+              "guides/history-and-messages"
             ]
           },
           {
-            "group": "AI tools",
+            "group": "Advanced",
             "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "guides/mcp-integration",
+              "guides/testing-and-overrides",
+              "guides/policies-and-persistence",
+              "guides/background-agents",
+              "guides/structured-output"
+            ]
+          },
+          {
+            "group": "Examples",
+            "pages": [
+              "examples/overview",
+              "examples/websocket-chat",
+              "examples/rag-storage",
+              "examples/multi-model-swarm"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "API Reference",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "Setup Functions",
             "pages": [
-              "api-reference/introduction"
+              "api-reference/add-agent",
+              "api-reference/add-swarm",
+              "api-reference/add-tool",
+              "api-reference/add-completion",
+              "api-reference/add-storage",
+              "api-reference/add-embedding",
+              "api-reference/add-state",
+              "api-reference/add-policy",
+              "api-reference/add-mcp",
+              "api-reference/add-pipeline",
+              "api-reference/add-outline"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "Session & Execution",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "api-reference/session",
+              "api-reference/execute",
+              "api-reference/fork",
+              "api-reference/scope",
+              "api-reference/emit",
+              "api-reference/run-stateless"
+            ]
+          },
+          {
+            "group": "Commit & Navigation",
+            "pages": [
+              "api-reference/commit-functions",
+              "api-reference/navigation-functions",
+              "api-reference/history-functions"
+            ]
+          },
+          {
+            "group": "Classes & Utilities",
+            "pages": [
+              "api-reference/adapter",
+              "api-reference/storage-class",
+              "api-reference/state-class",
+              "api-reference/persist",
+              "api-reference/schema-and-config"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

@@ -1,0 +1,361 @@
+---
+title: "Storage class: vector search and retrieval"
+description: "Storage and SharedStorage provide per-client and cross-client vector search, upsert, remove, list, and clear operations backed by embedding similarity."
+---
+
+The `Storage` and `SharedStorage` singletons expose static-style methods for interacting with named storage buckets registered via `addStorage`. Every storage bucket is backed by an embedding model that converts items into vectors; `take` queries use cosine similarity to find the closest matches. `Storage` operations are scoped to a specific `clientId`, while `SharedStorage` operates on a single shared index that all clients read from and write to.
+
+Both classes are singletons (instances of `StorageUtils` and `SharedStorageUtils` respectively) and all methods execute within a `beginContext` wrapper for logging and session validation.
+
+## Storage methods
+
+### `Storage.take`
+
+Retrieves the top-N items from a storage bucket that are semantically closest to a search string.
+
+```typescript
+Storage.take<T extends IStorageData = IStorageData>(payload: {
+  search: string;
+  total: number;
+  clientId: string;
+  agentName: AgentName;
+  storageName: StorageName;
+  score?: number;
+}): Promise<T[]>
+```
+
+<ParamField path="search" type="string" required>
+  The natural-language query string to embed and compare against stored items.
+</ParamField>
+
+<ParamField path="total" type="number" required>
+  Maximum number of results to return.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The active session ID. The session must have been started with `session()`.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent that owns this storage. The storage must be listed in that agent's `storages` array.
+</ParamField>
+
+<ParamField path="storageName" type="StorageName" required>
+  The registered storage name (from `addStorage`).
+</ParamField>
+
+<ParamField path="score" type="number">
+  Minimum cosine similarity threshold (0–1). Items scoring below this value are excluded. Defaults to `CC_STORAGE_SEARCH_SIMILARITY` (0.65).
+</ParamField>
+
+**Usage example** — finding phones in a product catalog:
+
+```typescript
+import { Storage } from "agent-swarm-kit";
+
+interface PhoneModel {
+  id: number;
+  title: string;
+  description: string;
+  diagonal: number;
+}
+
+const phones = await Storage.take<PhoneModel>({
+  search: "8 inch phone",
+  agentName: "sales-agent",
+  clientId,
+  storageName: "phone-storage",
+  total: 1,
+  score: 0.68,
+});
+
+console.log(phones); // [{ id: 42, title: "Phone X", diagonal: 8, ... }]
+```
+
+---
+
+### `Storage.upsert`
+
+Inserts a new item or updates an existing one (matched by `item.id`). The item's index is regenerated from `createIndex` and the embedding is recomputed.
+
+```typescript
+Storage.upsert<T extends IStorageData = IStorageData>(payload: {
+  item: T;
+  clientId: string;
+  agentName: AgentName;
+  storageName: StorageName;
+}): Promise<void>
+```
+
+<ParamField path="item" type="T" required>
+  The item to store. Must include an `id` field (`string | number`).
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The active session ID.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent whose storage is being updated.
+</ParamField>
+
+<ParamField path="storageName" type="StorageName" required>
+  The registered storage name.
+</ParamField>
+
+```typescript
+await Storage.upsert({
+  item: { id: 1, title: "Galaxy S24", description: "6.7-inch AMOLED", diagonal: 6.7 },
+  clientId,
+  agentName: "sales-agent",
+  storageName: "phone-storage",
+});
+```
+
+---
+
+### `Storage.remove`
+
+Removes a single item from storage by its ID.
+
+```typescript
+Storage.remove(payload: {
+  itemId: IStorageData["id"];
+  clientId: string;
+  agentName: AgentName;
+  storageName: StorageName;
+}): Promise<void>
+```
+
+<ParamField path="itemId" type="string | number" required>
+  The `id` value of the item to delete.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The active session ID.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent whose storage is being modified.
+</ParamField>
+
+<ParamField path="storageName" type="StorageName" required>
+  The registered storage name.
+</ParamField>
+
+```typescript
+await Storage.remove({
+  itemId: 1,
+  clientId,
+  agentName: "sales-agent",
+  storageName: "phone-storage",
+});
+```
+
+---
+
+### `Storage.get`
+
+Retrieves a single item by its exact ID. Returns `null` if no item with that ID exists.
+
+```typescript
+Storage.get<T extends IStorageData = IStorageData>(payload: {
+  itemId: IStorageData["id"];
+  clientId: string;
+  agentName: AgentName;
+  storageName: StorageName;
+}): Promise<T | null>
+```
+
+<ParamField path="itemId" type="string | number" required>
+  The exact ID of the item to retrieve.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The active session ID.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent whose storage is queried.
+</ParamField>
+
+<ParamField path="storageName" type="StorageName" required>
+  The registered storage name.
+</ParamField>
+
+---
+
+### `Storage.list`
+
+Returns all items in the storage bucket for the current client, with an optional filter predicate.
+
+```typescript
+Storage.list<T extends IStorageData = IStorageData>(payload: {
+  clientId: string;
+  agentName: AgentName;
+  storageName: StorageName;
+  filter?: (item: T) => boolean;
+}): Promise<T[]>
+```
+
+<ParamField path="clientId" type="string" required>
+  The active session ID.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent whose storage is listed.
+</ParamField>
+
+<ParamField path="storageName" type="StorageName" required>
+  The registered storage name.
+</ParamField>
+
+<ParamField path="filter" type="(item: T) => boolean">
+  Optional predicate. Only items for which this returns `true` are included in the result.
+</ParamField>
+
+```typescript
+// List all phones with diagonal >= 6 inches
+const largePhones = await Storage.list<PhoneModel>({
+  clientId,
+  agentName: "sales-agent",
+  storageName: "phone-storage",
+  filter: (p) => p.diagonal >= 6,
+});
+```
+
+---
+
+### `Storage.clear`
+
+Deletes all items from the storage bucket for the current client.
+
+```typescript
+Storage.clear(payload: {
+  clientId: string;
+  agentName: AgentName;
+  storageName: StorageName;
+}): Promise<void>
+```
+
+<ParamField path="clientId" type="string" required>
+  The active session ID.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent whose storage is cleared.
+</ParamField>
+
+<ParamField path="storageName" type="StorageName" required>
+  The registered storage name.
+</ParamField>
+
+---
+
+### `Storage.createNumericIndex`
+
+Returns the next available integer ID for use when inserting ordered items. The value is `currentLength + 1`.
+
+```typescript
+Storage.createNumericIndex(payload: {
+  clientId: string;
+  agentName: AgentName;
+  storageName: StorageName;
+}): Promise<number>
+```
+
+---
+
+## SharedStorage methods
+
+`SharedStorage` mirrors the `Storage` API but operates on a single index shared across all clients. There is no `clientId` parameter; all agents reading or writing the same `storageName` see the same data.
+
+### `SharedStorage.take`
+
+```typescript
+SharedStorage.take<T extends IStorageData = IStorageData>(payload: {
+  search: string;
+  total: number;
+  storageName: StorageName;
+  score?: number;
+}): Promise<T[]>
+```
+
+<ParamField path="search" type="string" required>
+  Query string to embed and compare.
+</ParamField>
+
+<ParamField path="total" type="number" required>
+  Maximum number of results.
+</ParamField>
+
+<ParamField path="storageName" type="StorageName" required>
+  The registered storage name.
+</ParamField>
+
+<ParamField path="score" type="number">
+  Minimum similarity threshold (0–1).
+</ParamField>
+
+---
+
+### `SharedStorage.upsert`
+
+```typescript
+SharedStorage.upsert<T extends IStorageData = IStorageData>(
+  item: T,
+  storageName: StorageName
+): Promise<void>
+```
+
+---
+
+### `SharedStorage.remove`
+
+```typescript
+SharedStorage.remove(
+  itemId: IStorageData["id"],
+  storageName: StorageName
+): Promise<void>
+```
+
+---
+
+### `SharedStorage.get`
+
+```typescript
+SharedStorage.get<T extends IStorageData = IStorageData>(
+  itemId: IStorageData["id"],
+  storageName: StorageName
+): Promise<T | null>
+```
+
+---
+
+### `SharedStorage.list`
+
+```typescript
+SharedStorage.list<T extends IStorageData = IStorageData>(
+  storageName: StorageName,
+  filter?: (item: T) => boolean
+): Promise<T[]>
+```
+
+---
+
+### `SharedStorage.clear`
+
+```typescript
+SharedStorage.clear(storageName: StorageName): Promise<void>
+```
+
+---
+
+## Difference between Storage and SharedStorage
+
+| Aspect | `Storage` | `SharedStorage` |
+|---|---|---|
+| Data scope | Per `clientId` | Shared across all clients |
+| Requires `clientId` | Yes | No |
+| Typical use | User-specific cart, history | Global product catalog, FAQ |
+| Session validation | Yes (throws if session invalid) | No session check |

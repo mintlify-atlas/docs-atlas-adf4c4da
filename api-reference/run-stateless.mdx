@@ -1,0 +1,116 @@
+---
+title: "runStateless — one-shot agent calls"
+description: "Run the active agent on a message without recording anything to conversation history. Ideal for previews, validators, and one-off computations."
+---
+
+`runStateless` triggers a full LLM completion cycle but does **not** append the input or the response to the session's chat history. The history stays exactly as it was before the call. This prevents model history overflow when you need the agent to process data — such as large tool payloads, storage search results, or document contents — that should not pollute the conversation context.
+
+If the active agent changes between when your tool was called and when `runStateless` runs, the call is silently skipped and returns `""`.
+
+## runStateless()
+
+```typescript
+function runStateless(
+  content: string,
+  clientId: string,
+  agentName: AgentName
+): Promise<string>
+```
+
+<ParamField path="content" type="string" required>
+  The input to process. The model sees this message but it is not written to history.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent to use. Execution is skipped if the active agent has changed.
+</ParamField>
+
+<ResponseField name="result" type="Promise<string>">
+  The model's response string. Returns `""` if execution was skipped because the agent changed.
+</ResponseField>
+
+### Example — one-off document analysis
+
+```typescript
+import { addTool, runStateless, commitToolOutput, execute } from "agent-swarm-kit";
+
+addTool({
+  toolName: "analyse-document",
+  call: async ({ toolId, clientId, agentName, isLast, params }) => {
+    const doc = await fetchDocument(params.docId);
+
+    // Process the document without adding it to the conversation history
+    const summary = await runStateless(
+      `Summarise this document in two sentences:\n\n${doc.content}`,
+      clientId,
+      agentName
+    );
+
+    await commitToolOutput(toolId, summary, clientId, agentName);
+    if (isLast) {
+      await execute("", clientId, agentName);
+    }
+  },
+  // ...
+});
+```
+
+---
+
+## runStatelessForce()
+
+Same as `runStateless` but skips the active-agent check. The message is always processed by the currently active agent.
+
+```typescript
+function runStatelessForce(
+  content: string,
+  clientId: string
+): Promise<string>
+```
+
+<ParamField path="content" type="string" required>
+  The input to process without writing to history.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ResponseField name="result" type="Promise<string>">
+  The model's response string.
+</ResponseField>
+
+### When to use runStateless vs runStatelessForce
+
+| | `runStateless` | `runStatelessForce` |
+|---|---|---|
+| Agent-change guard | Yes — skips if agent changed | No — always executes |
+| Requires `agentName` | Yes | No |
+| Use when | Inside a tool call tied to a specific agent | Programmatic one-off calls outside tool context |
+
+### Comparison with execute
+
+| | `runStateless` | `execute` |
+|---|---|---|
+| Writes to history | No | Yes |
+| Use case | Previews, validators, data processing | Triggering the agent's next conversational reply |
+
+### Example
+
+```typescript
+import { runStatelessForce } from "agent-swarm-kit";
+
+// Validate a user's input without affecting history
+const validation = await runStatelessForce(
+  `Is the following JSON valid according to the schema? ${userInput}`,
+  clientId
+);
+
+if (validation.includes("invalid")) {
+  // handle validation failure
+}
+```

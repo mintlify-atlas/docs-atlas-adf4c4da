@@ -1,0 +1,228 @@
+---
+title: "session — create a client session"
+description: "Create and manage a client session connected to a swarm. Supports plain, scheduled, and rate-limited variants with makeConnection for streaming."
+---
+
+`session` is the primary entry point for connecting a client to an agent swarm. It registers the client, initializes the session, and returns a `complete` function for sending messages and a `dispose` function for cleanup. Messages are queued automatically so calls are processed sequentially even when sent concurrently.
+
+## session()
+
+Creates a standard session with queued execution.
+
+```typescript
+function session<Payload extends object = object>(
+  clientId: string,
+  swarmName: SwarmName,
+  options?: { onDispose?: () => void }
+): {
+  complete: (content: string, payload?: Payload) => Promise<string>;
+  dispose: () => Promise<void>;
+}
+```
+
+<ParamField path="clientId" type="string" required>
+  Unique identifier for the client. Used to scope history, agent state, and navigation to this session.
+</ParamField>
+
+<ParamField path="swarmName" type="SwarmName" required>
+  Name of the swarm this session connects to. Must be registered with `addSwarm`.
+</ParamField>
+
+<ParamField path="options.onDispose" type="() => void">
+  Optional callback invoked after the session is disposed. Use this to perform any client-side cleanup.
+</ParamField>
+
+<ResponseField name="complete" type="(content: string, payload?: Payload) => Promise<string>">
+  Sends a message to the active agent and returns the agent's response. Calls are queued so they execute sequentially.
+</ResponseField>
+
+<ResponseField name="dispose" type="() => Promise<void>">
+  Tears down the session, releasing agents, history, storage, state, and all associated resources.
+</ResponseField>
+
+### Example — WebSocket server
+
+```typescript
+import { session, addSwarm, addAgent, addCompletion } from "agent-swarm-kit";
+
+app.get("/api/v1/session/:clientId", upgradeWebSocket((ctx) => {
+  const clientId = ctx.req.param("clientId");
+  const { complete, dispose } = session(clientId, "main-swarm");
+
+  return {
+    onMessage: async (event, ws) => {
+      const message = event.data.toString();
+      ws.send(await complete(message));
+    },
+    onClose: async () => {
+      await dispose();
+    },
+  };
+}));
+```
+
+---
+
+## session.scheduled()
+
+Creates a session that delays execution by a configurable amount. When `complete` is called, the user message is committed to history immediately (so the user sees it right away), and the actual agent execution runs after the delay. If `complete` is called again before the delay expires, the earlier call is replaced.
+
+```typescript
+session.scheduled<Payload extends object = object>(
+  clientId: string,
+  swarmName: SwarmName,
+  options?: { delay?: number; onDispose?: () => void }
+): {
+  complete: (content: string, payload?: Payload) => Promise<string>;
+  dispose: () => Promise<void>;
+}
+```
+
+<ParamField path="clientId" type="string" required>
+  Unique identifier for the client session.
+</ParamField>
+
+<ParamField path="swarmName" type="SwarmName" required>
+  Name of the swarm to connect to.
+</ParamField>
+
+<ParamField path="options.delay" type="number" default="1000">
+  Debounce delay in milliseconds. The agent executes this many milliseconds after the last `complete` call.
+</ParamField>
+
+<ParamField path="options.onDispose" type="() => void">
+  Optional callback invoked after disposal.
+</ParamField>
+
+### Example
+
+```typescript
+const { complete, dispose } = session.scheduled("client-123", "chat-swarm", {
+  delay: 2000,
+});
+
+// Message is saved to history immediately; agent runs 2s after the last call
+const result = await complete("What is the BTC price?");
+```
+
+---
+
+## session.rate()
+
+Creates a session that enforces a rate limit. If `complete` is called more frequently than the configured delay allows, the excess calls return an empty string with a console warning instead of throwing.
+
+```typescript
+session.rate<Payload extends object = object>(
+  clientId: string,
+  swarmName: SwarmName,
+  options?: { delay?: number; onDispose?: () => void }
+): {
+  complete: (content: string, payload?: Payload) => Promise<string>;
+  dispose: () => Promise<void>;
+}
+```
+
+<ParamField path="clientId" type="string" required>
+  Unique identifier for the client session.
+</ParamField>
+
+<ParamField path="swarmName" type="SwarmName" required>
+  Name of the swarm to connect to.
+</ParamField>
+
+<ParamField path="options.delay" type="number" default="1000">
+  Minimum time in milliseconds between executions. Calls within this window return `""`.
+</ParamField>
+
+<ParamField path="options.onDispose" type="() => void">
+  Optional callback invoked after disposal.
+</ParamField>
+
+### Example
+
+```typescript
+const { complete, dispose } = session.rate("client-123", "chat-swarm", {
+  delay: 5000,
+});
+
+// Only one execution per 5 seconds; extra calls return ""
+const result = await complete("Throttled message");
+```
+
+---
+
+## makeConnection()
+
+Creates a bidirectional streaming connection. Instead of returning a response string from `complete`, it pushes output to the `connector` callback as the agent produces it. Use this pattern for real-time streaming or WebSocket push scenarios.
+
+```typescript
+function makeConnection<Payload extends object = object>(
+  connector: (message: string) => Promise<void>,
+  clientId: string,
+  swarmName: SwarmName
+): (content: string, payload?: Payload) => Promise<void>
+```
+
+<ParamField path="connector" type="(message: string) => Promise<void>" required>
+  Callback that receives each outgoing message from the agent. Typically sends the message over the WebSocket or HTTP stream.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  Unique identifier for the client connection.
+</ParamField>
+
+<ParamField path="swarmName" type="SwarmName" required>
+  Name of the swarm to connect to.
+</ParamField>
+
+Also available as `makeConnection.scheduled(connector, clientId, swarmName, { delay })` and `makeConnection.rate(connector, clientId, swarmName, { delay })` with the same semantics as the `session` variants.
+
+### Example — streaming WebSocket
+
+```typescript
+import { makeConnection, disposeConnection } from "agent-swarm-kit";
+
+app.get("/ws/:clientId", upgradeWebSocket((ctx) => {
+  const clientId = ctx.req.param("clientId");
+
+  const sendMessage = makeConnection(
+    async (outgoing) => ws.send(outgoing),
+    clientId,
+    "main-swarm"
+  );
+
+  return {
+    onMessage: async (event, ws) => {
+      await sendMessage(event.data.toString());
+    },
+    onClose: async () => {
+      await disposeConnection(clientId, "main-swarm");
+    },
+  };
+}));
+```
+
+---
+
+## disposeConnection()
+
+Explicitly tears down a connection created by `makeConnection`, cleaning up all associated resources (agents, history, storage, state, computes, MCP connections, performance metrics).
+
+```typescript
+function disposeConnection(
+  clientId: string,
+  swarmName: SwarmName
+): Promise<void>
+```
+
+<ParamField path="clientId" type="string" required>
+  The client identifier of the session to dispose.
+</ParamField>
+
+<ParamField path="swarmName" type="SwarmName" required>
+  The swarm name the session was connected to.
+</ParamField>
+
+<Note>
+  Sessions created with `session()` already call `disposeConnection` internally when you call `dispose()`. You only need to call `disposeConnection` directly when using `makeConnection`.
+</Note>

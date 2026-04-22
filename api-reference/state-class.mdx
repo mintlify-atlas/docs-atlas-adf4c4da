@@ -1,0 +1,271 @@
+---
+title: "State and Compute classes for agent data"
+description: "State, SharedState, Compute, and SharedCompute provide per-client mutable state and derived computed values with session validation and context management."
+---
+
+Agent swarm kit separates runtime agent data into two concepts: **state** (mutable values that can be read and written by tools) and **compute** (derived values that are recalculated on demand). Both come in per-client and shared variants.
+
+- `State` / `SharedState` — directly mutable values tied to a named state definition (`addState`).
+- `Compute` / `SharedCompute` — read-only derived values computed by a function tied to a named compute definition (`addCompute`).
+
+All four are singletons and all methods execute inside a `beginContext` wrapper for logging and validation.
+
+## State class
+
+`State` manages per-client state keyed by `clientId`, `agentName`, and `stateName`. The agent must list the state in its `states` array or an error is thrown.
+
+### `State.getState`
+
+Reads the current value of a named state for the given client and agent.
+
+```typescript
+State.getState<T = any>(payload: {
+  clientId: string;
+  agentName: AgentName;
+  stateName: StateName;
+}): Promise<T>
+```
+
+<ParamField path="clientId" type="string" required>
+  The active client session ID.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent that owns this state. Must have the state registered in its `states` array.
+</ParamField>
+
+<ParamField path="stateName" type="StateName" required>
+  The registered state name (from `addState`).
+</ParamField>
+
+<ResponseField name="returns" type="Promise<T>">
+  The current state value, or the default value from `getDefaultState` if the state has not been set yet.
+</ResponseField>
+
+```typescript
+import { State } from "agent-swarm-kit";
+
+const cart = await State.getState<string[]>({
+  clientId,
+  agentName: "sales-agent",
+  stateName: "cart-state",
+});
+// cart: ["item-1", "item-2"]
+```
+
+---
+
+### `State.setState`
+
+Updates the value of a named state. Accepts either a new value directly or a dispatch function that receives the previous state and returns the next state.
+
+```typescript
+State.setState<T = any>(
+  dispatchFn: T | ((prevState: T) => Promise<T>),
+  payload: {
+    clientId: string;
+    agentName: AgentName;
+    stateName: StateName;
+  }
+): Promise<void>
+```
+
+<ParamField path="dispatchFn" type="T | ((prevState: T) => Promise<T>)" required>
+  Either the new value to store, or an async function that receives the previous state and returns the updated state.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The active client session ID.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent that owns this state.
+</ParamField>
+
+<ParamField path="stateName" type="StateName" required>
+  The registered state name.
+</ParamField>
+
+```typescript
+import { State } from "agent-swarm-kit";
+
+// Direct value
+await State.setState(["item-1", "item-2", "item-3"], {
+  clientId,
+  agentName: "sales-agent",
+  stateName: "cart-state",
+});
+
+// Functional update — append to previous cart
+await State.setState<string[]>(
+  async (prev) => [...prev, "item-4"],
+  {
+    clientId,
+    agentName: "sales-agent",
+    stateName: "cart-state",
+  }
+);
+```
+
+---
+
+### `State.clearState`
+
+Resets the named state to its initial default value (provided by `getDefaultState` in the state schema).
+
+```typescript
+State.clearState<T = any>(payload: {
+  clientId: string;
+  agentName: AgentName;
+  stateName: StateName;
+}): Promise<T>
+```
+
+<ParamField path="clientId" type="string" required>
+  The active client session ID.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent that owns this state.
+</ParamField>
+
+<ParamField path="stateName" type="StateName" required>
+  The registered state name.
+</ParamField>
+
+<ResponseField name="returns" type="Promise<T>">
+  The reset (default) state value.
+</ResponseField>
+
+---
+
+## SharedState class
+
+`SharedState` manages state shared across all clients. The API is identical to `State` but without `clientId` or `agentName` parameters—there is one value per `stateName` regardless of who reads or writes it.
+
+### `SharedState.getState`
+
+```typescript
+SharedState.getState<T = any>(stateName: StateName): Promise<T>
+```
+
+### `SharedState.setState`
+
+```typescript
+SharedState.setState<T = any>(
+  dispatchFn: T | ((prevSharedState: T) => Promise<T>),
+  stateName: StateName
+): Promise<void>
+```
+
+### `SharedState.clearState`
+
+```typescript
+SharedState.clearState<T = any>(stateName: StateName): Promise<T>
+```
+
+```typescript
+import { SharedState } from "agent-swarm-kit";
+
+// Read the global maintenance flag
+const isMaintenance = await SharedState.getState<boolean>("maintenance-flag");
+
+// Toggle it
+await SharedState.setState<boolean>(
+  async (prev) => !prev,
+  "maintenance-flag"
+);
+```
+
+---
+
+## Compute class
+
+`Compute` provides derived values that are recalculated by the compute function registered with `addCompute`. Unlike `State`, you cannot write a compute value directly — you call `update` to trigger recomputation and `getComputeData` to retrieve the result.
+
+### `Compute.update`
+
+Triggers recomputation of the compute value for a specific client.
+
+```typescript
+Compute.update(
+  clientId: string,
+  computeName: ComputeName
+): Promise<void>
+```
+
+<ParamField path="clientId" type="string" required>
+  The active client session ID.
+</ParamField>
+
+<ParamField path="computeName" type="ComputeName" required>
+  The registered compute name (from `addCompute`).
+</ParamField>
+
+---
+
+### `Compute.getComputeData`
+
+Retrieves the last computed value for the given client.
+
+```typescript
+Compute.getComputeData<T extends IComputeData = any>(
+  clientId: string,
+  computeName: ComputeName
+): Promise<T>
+```
+
+<ParamField path="clientId" type="string" required>
+  The active client session ID.
+</ParamField>
+
+<ParamField path="computeName" type="ComputeName" required>
+  The registered compute name.
+</ParamField>
+
+<ResponseField name="returns" type="Promise<T>">
+  The most recently computed value.
+</ResponseField>
+
+```typescript
+import { Compute } from "agent-swarm-kit";
+
+// Trigger recomputation (e.g. after state change)
+await Compute.update(clientId, "cart-total-compute");
+
+// Read the result
+const total = await Compute.getComputeData<number>(clientId, "cart-total-compute");
+console.log(`Cart total: $${total}`);
+```
+
+---
+
+## SharedCompute class
+
+`SharedCompute` mirrors `Compute` but operates on a single shared compute instance with no `clientId`. Updates and reads apply globally.
+
+### `SharedCompute.update`
+
+```typescript
+SharedCompute.update(computeName: ComputeName): Promise<void>
+```
+
+### `SharedCompute.getComputeData`
+
+```typescript
+SharedCompute.getComputeData<T extends IComputeData = any>(
+  computeName: ComputeName
+): Promise<T>
+```
+
+---
+
+## State vs Compute
+
+| Aspect | `State` / `SharedState` | `Compute` / `SharedCompute` |
+|---|---|---|
+| Writable | Yes (`setState`) | No (read-only) |
+| Initial value | `getDefaultState` callback | Computed by `addCompute` function |
+| Persistence | Optional (`persist: true`) | Not persisted |
+| Typical use | Cart contents, user preferences | Totals, rankings, derived metrics |
+| Middleware support | Yes (`middlewares` array) | No |

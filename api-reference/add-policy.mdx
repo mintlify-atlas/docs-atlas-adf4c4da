@@ -1,0 +1,128 @@
+---
+title: "addPolicy — configure content moderation"
+description: "Register an input/output validation policy with ban-list management and optional auto-ban so swarms can enforce content rules on every message."
+---
+
+`addPolicy` registers a content moderation policy in the global policy registry. Swarms attach policies via their `policies` array. Before each inbound message is dispatched to an agent, the swarm calls `validateInput` on every attached policy; before the response is returned to the caller, it calls `validateOutput`. If a client is banned, `getBanMessage` is returned instead of forwarding the message. When `autoBan` is `true`, any failed validation automatically bans the client.
+
+## Signature
+
+```typescript
+function addPolicy(policySchema: IPolicySchema): PolicyName
+```
+
+## Parameters
+
+<ParamField path="policySchema" type="IPolicySchema" required>
+  Configuration object for the policy.
+
+  <ParamField path="policyName" type="PolicyName" required>
+    Unique string identifier for this policy within the swarm.
+  </ParamField>
+
+  <ParamField path="banMessage" type="string">
+    Default message returned to a banned client when no custom `getBanMessage` is provided.
+  </ParamField>
+
+  <ParamField path="autoBan" type="boolean">
+    When `true`, a client is automatically banned the first time their input or output fails validation.
+  </ParamField>
+
+  <ParamField path="persist" type="boolean">
+    When `true`, the ban list is serialized to persistent storage so bans survive restarts.
+  </ParamField>
+
+  <ParamField path="getBanMessage" type="(clientId: SessionId, policyName: PolicyName, swarmName: SwarmName) => Promise<string | null> | string | null">
+    Returns a custom ban message per client. Overrides `banMessage` when provided. Return `null` to fall back to `banMessage`.
+  </ParamField>
+
+  <ParamField path="getBannedClients" type="(policyName: PolicyName, swarmName: SwarmName) => SessionId[] | Promise<SessionId[]>">
+    Custom loader for the ban list. Override to load banned clients from an external store instead of the built-in persistence layer.
+  </ParamField>
+
+  <ParamField path="setBannedClients" type="(clientIds: SessionId[], policyName: PolicyName, swarmName: SwarmName) => Promise<void> | void">
+    Custom writer for the ban list. Called whenever the list changes. Override to persist bans to your database.
+  </ParamField>
+
+  <ParamField path="validateInput" type="(incoming: string, clientId: SessionId, policyName: PolicyName, swarmName: SwarmName) => Promise<boolean> | boolean">
+    Validates a message before it is forwarded to the active agent. Return `false` to block the message (and auto-ban if `autoBan` is `true`).
+  </ParamField>
+
+  <ParamField path="validateOutput" type="(outgoing: string, clientId: SessionId, policyName: PolicyName, swarmName: SwarmName) => Promise<boolean> | boolean">
+    Validates the agent's response before it is returned to the caller. Return `false` to suppress the response (and auto-ban if `autoBan` is `true`).
+  </ParamField>
+
+  <ParamField path="callbacks" type="IPolicyCallbacks">
+    Lifecycle hooks for policy events. Available hooks: `onInit`, `onValidateInput`, `onValidateOutput`, `onBanClient`, `onUnbanClient`.
+  </ParamField>
+
+  <ParamField path="docDescription" type="string">
+    Human-readable description for documentation and tooling introspection.
+  </ParamField>
+</ParamField>
+
+## Returns
+
+<ResponseField name="PolicyName" type="string" required>
+  The `policyName` value from the provided schema. Add this to a swarm's `policies` array to activate enforcement.
+</ResponseField>
+
+## Example
+
+```typescript
+import { addPolicy, addSwarm } from "agent-swarm-kit";
+
+const PROFANITY_POLICY = addPolicy({
+  policyName: "profanity_policy",
+  banMessage: "Your account has been suspended due to a policy violation.",
+  autoBan: false,
+  persist: true,
+
+  validateInput: async (incoming, clientId) => {
+    const hasProfanity = await profanityFilter.check(incoming);
+    if (hasProfanity) {
+      console.warn(`Policy violation from ${clientId}: profanity detected.`);
+    }
+    return !hasProfanity;
+  },
+
+  validateOutput: async (outgoing) => {
+    // Prevent the model from ever outputting PII patterns
+    const piiPattern = /\b\d{3}-\d{2}-\d{4}\b/; // SSN pattern
+    return !piiPattern.test(outgoing);
+  },
+
+  getBanMessage: async (clientId, policyName, swarmName) => {
+    const reason = await db.bans.getReason(clientId);
+    return reason
+      ? `Your account is suspended: ${reason}`
+      : "Your account has been suspended.";
+  },
+
+  getBannedClients: async (policyName, swarmName) => {
+    return db.bans.getActiveBans(swarmName);
+  },
+
+  setBannedClients: async (clientIds, policyName, swarmName) => {
+    await db.bans.syncBans(swarmName, clientIds);
+  },
+
+  callbacks: {
+    onBanClient: (clientId, swarmName, policyName) => {
+      console.log(`Client ${clientId} banned in ${swarmName} by ${policyName}`);
+    },
+    onValidateInput: (incoming, clientId) => {
+      console.log(`Validating input from ${clientId}`);
+    },
+  },
+
+  docDescription: "Blocks profanity and prevents PII in responses; persists ban list.",
+});
+
+addSwarm({
+  swarmName: "main_swarm",
+  defaultAgent: "triage_agent",
+  agentList: ["triage_agent"],
+  policies: [PROFANITY_POLICY],
+});
+```

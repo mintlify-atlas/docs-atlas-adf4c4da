@@ -1,0 +1,248 @@
+---
+title: "RAG with vector storage and embeddings"
+description: "Build a retrieval-augmented generation pipeline with addStorage, addEmbedding, cosine similarity, and Storage.take() to give agents long-term searchable memory."
+keywords: ["RAG", "vector search", "embeddings", "Storage", "addStorage", "addEmbedding", "cosine similarity", "agent-swarm-kit"]
+---
+
+Agent Swarm Kit's storage layer lets agents maintain a long-term, searchable knowledge base. You define an embedding model to convert text into vectors, attach it to a storage collection, and then query that collection at runtime using `Storage.take()`. The library handles indexing, similarity scoring, and result filtering so your tool code stays focused on business logic. The examples below are drawn from the [repl-phone-seller](https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/repl-phone-seller) and [binance-candle-chat](https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/binance-candle-chat) demos.
+
+## Define an embedding
+
+`addEmbedding` requires two functions: `createEmbedding`, which converts a text string into a numeric vector, and `calculateSimilarity`, which scores how close two vectors are. The example below uses Ollama's `nomic-embed-text` model and TensorFlow.js cosine similarity, taken directly from `binance-candle-chat/src/lib/swarm.ts`.
+
+```typescript
+import { addEmbedding } from "agent-swarm-kit";
+import { Ollama } from "ollama";
+import { tidy, mul, norm, sum, tensor1d, div } from "@tensorflow/tfjs-core";
+
+const ollama = new Ollama();
+
+const NOMIC_EMBEDDING = addEmbedding({
+  embeddingName: "nomic_embedding",
+  calculateSimilarity: async (a, b) => {
+    const tensorA = tensor1d(a);
+    const tensorB = tensor1d(b);
+    const dotProduct = sum(mul(tensorA, tensorB));
+    const normA = norm(tensorA);
+    const normB = norm(tensorB);
+    const normProduct = mul(normA, normB);
+    const cosineTensor = div(dotProduct, normProduct);
+    const [similarity] = await cosineTensor.data();
+    tensorA.dispose();
+    tensorB.dispose();
+    dotProduct.dispose();
+    normA.dispose();
+    normB.dispose();
+    normProduct.dispose();
+    cosineTensor.dispose();
+    return similarity;
+  },
+  createEmbedding: async (text) => {
+    const { embedding } = await ollama.embeddings({
+      model: "nomic-embed-text",
+      prompt: text,
+    });
+    return embedding;
+  },
+});
+```
+
+## Set up storage
+
+`addStorage` ties a data collection to an embedding. The `createIndex` function extracts the text that will be embedded and indexed for each item. You can return a plain string or an object whose values are concatenated.
+
+<Tabs>
+  <Tab title="Phone catalog (repl-phone-seller)">
+    The phone seller demo indexes each phone by its `title` and `description` fields. Data is loaded from a JSON file on startup.
+
+    ```typescript
+    import { addStorage } from "agent-swarm-kit";
+    import { readFile } from "fs/promises";
+    import { PhoneModel } from "../../model/Phone.model";
+
+    const PHONE_STORAGE = addStorage<PhoneModel>({
+      storageName: "phone_storage",
+      createIndex: ({ title, description }) => ({ title, description }),
+      shared: true,
+      embedding: "nomic_embedding",
+      getDefaultData: async () => {
+        const phoneBuffer = await readFile("./data/phones.json");
+        return JSON.parse(phoneBuffer.toString());
+      },
+    });
+    ```
+
+    Setting `shared: true` means all client sessions read from the same underlying dataset—useful for product catalogs that never change between users.
+  </Tab>
+  <Tab title="Facts with default data (redis-persist-chat)">
+    The Redis persistence demo pre-populates a facts collection with `getDefaultData`. On first use the library embeds and indexes each entry automatically.
+
+    ```typescript
+    import { addStorage } from "agent-swarm-kit";
+    import type { IFactSchema } from "../../model/FactSchema.model";
+
+    addStorage<IFactSchema>({
+      storageName: "fact_storage",
+      createIndex: ({ description }) => `${description}`,
+      embedding: "nomic_embedding",
+      getDefaultData: () => [
+        {
+          id: 1,
+          title: "Honey never spoils",
+          description:
+            "Archaeological findings have uncovered pots of honey in ancient Egyptian tombs that are over 3,000 years old and still perfectly edible.",
+        },
+        {
+          id: 2,
+          title: "Octopuses have three hearts",
+          description:
+            "Two hearts pump blood through the gills, while the third pumps it through the rest of the body.",
+        },
+        {
+          id: 3,
+          title: "A day on Venus is longer than its year",
+          description:
+            "Venus takes 243 Earth days to rotate once on its axis but only 225 Earth days to orbit the Sun completely.",
+        },
+      ],
+    });
+    ```
+  </Tab>
+  <Tab title="Trading orders (binance-candle-chat)">
+    The trading swarm indexes buy and sell orders so agents can later calculate portfolio averages and profit/loss.
+
+    ```typescript
+    import { addStorage } from "agent-swarm-kit";
+    import type { IOrderSchema } from "../utils/calculateProfitLoss";
+
+    addStorage<IOrderSchema>({
+      storageName: "order_storage",
+      createIndex: ({ type, coin, quantity, price }) => ({
+        type,
+        coin,
+        quantity,
+        price,
+      }),
+      embedding: "nomic_embedding",
+    });
+    ```
+  </Tab>
+</Tabs>
+
+## Attach storage to an agent
+
+List the storage names in the `storages` array when calling `addAgent`. An agent can access multiple storages.
+
+```typescript
+import { addAgent } from "agent-swarm-kit";
+
+addAgent({
+  agentName: "sales_agent",
+  completion: "ollama_completion",
+  prompt: "You are a phone sales assistant. Use the search tools to find phones.",
+  tools: ["search_phone_tool", "search_phone_by_diagonal_tool", "add_to_basket_tool"],
+  storages: ["phone_storage", "basket_storage"],
+});
+```
+
+## Query storage with Storage.take()
+
+Use `Storage.take()` inside a tool call to perform a similarity search. The `search` parameter is the user's natural-language query; the library embeds it on the fly and ranks stored items by cosine similarity.
+
+```typescript
+import { addTool, commitToolOutput, execute, Storage } from "agent-swarm-kit";
+import { PhoneModel } from "../../model/Phone.model";
+
+addTool({
+  toolName: "search_phone_tool",
+  validate: async ({ params }) => !!params.search,
+  call: async ({ toolId, clientId, agentName, params }) => {
+    const phones = await Storage.take<PhoneModel>({
+      search: params.search as string,
+      agentName,
+      clientId,
+      storageName: "phone_storage",
+      total: 15,    // return at most 15 results
+      score: 0.68,  // discard items with similarity below this threshold
+    });
+
+    if (!phones.length) {
+      await commitToolOutput(toolId, "Nothing found", clientId, agentName);
+      await execute(
+        "The phone was not found, ask me to clarify which phone I want",
+        clientId,
+        agentName
+      );
+      return;
+    }
+
+    await commitToolOutput(toolId, JSON.stringify(phones), clientId, agentName);
+    await execute(
+      "List the phone models found, separated by commas. Ask if I'm ready to add one to the basket",
+      clientId,
+      agentName
+    );
+  },
+  type: "function",
+  function: {
+    name: "search_phone_tool",
+    description: "Find a phone using contextual keyword search",
+    parameters: {
+      type: "object",
+      properties: {
+        search: {
+          type: "string",
+          description: "Keywords for the embedding search",
+        },
+      },
+      required: ["search"],
+    },
+  },
+});
+```
+
+The `score` threshold (0–1) controls result quality. A value of `0.68` returns items with at least 68% cosine similarity to the query. Increase it for higher precision; lower it to cast a wider net.
+
+## Filter by field with Storage.list()
+
+For structured queries—such as searching by screen diagonal—use `Storage.list()` with a `filter` predicate instead of a similarity search.
+
+```typescript
+import { Storage } from "agent-swarm-kit";
+import { PhoneModel } from "../../model/Phone.model";
+
+const phones = await Storage.list<PhoneModel>({
+  agentName,
+  clientId,
+  storageName: "phone_storage",
+  filter: ({ diagonal }) =>
+    diagonal >= diagonalFrom - 1 && diagonal <= diagonalTo + 1,
+});
+```
+
+## Write items with Storage.upsert()
+
+Agents can persist new records at runtime. The trading swarm writes every buy and sell order as it is placed:
+
+```typescript
+import { Storage } from "agent-swarm-kit";
+
+await Storage.upsert<IOrderSchema>({
+  item: {
+    id: await Storage.createNumericIndex({
+      clientId,
+      agentName,
+      storageName: "order_storage",
+    }),
+    coin: "BTC",
+    price: 67500.0,
+    quantity: 0.00148,
+    type: "buy",
+  },
+  clientId,
+  agentName,
+  storageName: "order_storage",
+});
+```
+
+`Storage.createNumericIndex` returns a monotonically increasing integer ID scoped to the client, making it safe to call from concurrent tool executions.

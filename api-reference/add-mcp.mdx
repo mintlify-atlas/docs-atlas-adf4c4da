@@ -1,0 +1,100 @@
+---
+title: "addMCP — connect to an MCP tool server"
+description: "Register an MCP server that exposes a dynamic tool catalog agents can list and invoke without adding each tool individually to the registry."
+---
+
+`addMCP` registers a Model Context Protocol (MCP) server in the global MCP registry. Agents reference MCP servers by name in their `mcp` array. Unlike static tools registered with `addTool`, MCP tools are discovered dynamically at runtime: the swarm calls `listTools` to fetch the current catalog and `callTool` to invoke an individual tool. This allows the tool set to change without restarting the process.
+
+## Signature
+
+```typescript
+function addMCP(mcpSchema: IMCPSchema): MCPName
+```
+
+## Parameters
+
+<ParamField path="mcpSchema" type="IMCPSchema" required>
+  Configuration object for the MCP server connection.
+
+  <ParamField path="mcpName" type="MCPName" required>
+    Unique string identifier for this MCP server within the swarm.
+  </ParamField>
+
+  <ParamField path="listTools" type="(clientId: string) => Promise<IMCPTool<unknown>[]>" required>
+    Returns the current list of tools available from the MCP server for the given client. Called before each completion to populate the tool list sent to the LLM. The result is cached per `clientId` until `updateToolsForClient` or `updateToolsForAll` is called.
+  </ParamField>
+
+  <ParamField path="callTool" type="<T extends MCPToolValue>(toolName: string, dto: IMCPToolCallDto<T>) => Promise<MCPToolOutput>" required>
+    Invokes a tool on the MCP server. `dto` carries the full invocation context (client ID, agent name, parameters, abort signal, etc.). Return a string to automatically commit the result as tool output; return `undefined` or `void` to handle output manually.
+  </ParamField>
+
+  <ParamField path="callbacks" type="Partial<IMCPCallbacks>">
+    Lifecycle hooks for MCP events. Available hooks: `onInit`, `onDispose(clientId)`, `onFetch(clientId)`, `onList(clientId)`, `onCall(toolName, dto)`, `onUpdate(mcpName, clientId)`.
+  </ParamField>
+
+  <ParamField path="docDescription" type="string">
+    Human-readable description for documentation and tooling introspection.
+  </ParamField>
+</ParamField>
+
+## Returns
+
+<ResponseField name="MCPName" type="string" required>
+  The `mcpName` value from the provided schema. Add this to an agent's `mcp` array to enable dynamic tool discovery.
+</ResponseField>
+
+## Example
+
+### Connecting to a local MCP server via stdio
+
+```typescript
+import { addMCP, addAgent } from "agent-swarm-kit";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const transport = new StdioClientTransport({
+  command: "npx",
+  args: ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"],
+});
+
+const mcpClient = new Client({ name: "swarm-client", version: "1.0.0" });
+await mcpClient.connect(transport);
+
+const FILESYSTEM_MCP = addMCP({
+  mcpName: "filesystem_mcp",
+
+  listTools: async (clientId) => {
+    const { tools } = await mcpClient.listTools();
+    return tools;
+  },
+
+  callTool: async (toolName, dto) => {
+    const result = await mcpClient.callTool({
+      name: toolName,
+      arguments: dto.params as Record<string, unknown>,
+    });
+    // Return the text content so it is auto-committed as tool output
+    const text = result.content
+      .filter((c) => c.type === "text")
+      .map((c) => c.text)
+      .join("\n");
+    return text || undefined;
+  },
+
+  callbacks: {
+    onInit: () => console.log("Filesystem MCP initialized"),
+    onCall: (toolName, dto) => {
+      console.log(`MCP call: ${toolName} for client ${dto.clientId}`);
+    },
+  },
+
+  docDescription: "Exposes filesystem read/write/search tools via the MCP filesystem server.",
+});
+
+addAgent({
+  agentName: "file_agent",
+  completion: "openai_gpt4o",
+  prompt: "You are a file management assistant. Use the filesystem tools to help users.",
+  mcp: [FILESYSTEM_MCP],
+});
+```

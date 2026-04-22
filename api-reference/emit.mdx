@@ -1,0 +1,102 @@
+---
+title: "emit — send messages directly to clients"
+description: "Push a string to the connected client without triggering LLM execution. Use emitForce to bypass the active-agent check inside nested calls."
+---
+
+`emit` delivers a string to the client as if it were model output, but without running any LLM inference. It is designed exclusively for sessions created with [`makeConnection`](/api-reference/session#makeconnection). Use it inside tool calls when you want to send a status update, progress message, or notification to the user without starting a new completion cycle.
+
+<Info>
+  `emit` is for **pushing output to the user**. [`execute`](/api-reference/execute) is for **triggering the LLM**. The two are complementary: `emit` sends a string you already have, `execute` asks the model to generate one.
+</Info>
+
+## emit()
+
+Sends `content` to the client connected via `makeConnection`. If `agentName` no longer matches the currently active agent, the call is silently skipped.
+
+```typescript
+function emit(
+  content: string,
+  clientId: string,
+  agentName: AgentName
+): Promise<void>
+```
+
+<ParamField path="content" type="string" required>
+  The string to deliver to the client.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The name of the agent that is sending the message. The call is skipped if the active agent has changed since the tool was invoked.
+</ParamField>
+
+<Warning>
+  `emit` only works in sessions created with `makeConnection`. Calling it on a `session()`-based connection throws an error.
+</Warning>
+
+### Example — streaming status from a tool
+
+```typescript
+import { addTool, emit, commitToolOutput, execute } from "agent-swarm-kit";
+
+addTool({
+  toolName: "long-running-analysis",
+  call: async ({ toolId, clientId, agentName, isLast }) => {
+    // Immediately push a status update to the user
+    await emit("Analysing market data, please wait...", clientId, agentName);
+
+    const result = await runAnalysis();
+
+    await commitToolOutput(toolId, result, clientId, agentName);
+    if (isLast) {
+      await execute("", clientId, agentName);
+    }
+  },
+  // ...
+});
+```
+
+---
+
+## emitForce()
+
+Same as `emit` but skips the active-agent check. The content is always delivered to the client regardless of which agent is currently active.
+
+```typescript
+function emitForce(
+  content: string,
+  clientId: string
+): Promise<void>
+```
+
+<ParamField path="content" type="string" required>
+  The string to deliver to the client.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The unique identifier of the client session.
+</ParamField>
+
+<Warning>
+  Like `emit`, `emitForce` only works in `makeConnection` sessions.
+</Warning>
+
+### When to use emit vs emitForce
+
+| | `emit` | `emitForce` |
+|---|---|---|
+| Agent-change guard | Yes — skips if agent changed | No — always delivers |
+| Requires `agentName` | Yes | No |
+| Use when | Inside a tool call tied to a specific agent | Programmatic notifications from outside a tool |
+
+### Example
+
+```typescript
+import { emitForce } from "agent-swarm-kit";
+
+// Push a system notification regardless of agent state
+await emitForce("System maintenance in 5 minutes.", clientId);
+```

@@ -1,0 +1,154 @@
+---
+title: "Build a WebSocket chat with agent swarms"
+description: "Connect an agent swarm to a WebSocket server using session(), makeConnection(), or the Chat API—with proper clientId scoping and resource disposal."
+keywords: ["WebSocket", "session", "makeConnection", "Chat", "clientId", "Bun", "Hono", "agent-swarm-kit"]
+---
+
+Every agent swarm needs a transport layer that maps incoming messages to the correct client session. `agent-swarm-kit` provides three connection primitives—`session`, `makeConnection`, and `Chat`—that all follow the same pattern: a `clientId` string identifies the user, messages flow in, agent responses flow out, and resources are released on close. The examples below are taken directly from the library's demo projects and getting-started documentation.
+
+## The clientId pattern
+
+The `clientId` is the primary key for a client session. It scopes conversation history, the active agent, and any per-user state. In a WebSocket server you typically read it from a URL query parameter; for a CLI you can use a fixed string or a random UUID.
+
+```typescript
+// Read from URL: ws://localhost:1337?clientId=user-abc
+const clientId = new URL(req.url).searchParams.get("clientId")!;
+
+// Generate for a new CLI session
+import { randomUUID } from "crypto";
+const clientId = randomUUID();
+```
+
+<Note>
+  Each `session` or `makeConnection` call serialises incoming messages through a queue, so concurrent sends from the same `clientId` are processed one at a time. This prevents race conditions in tool calls and agent navigation.
+</Note>
+
+## Three connection patterns
+
+<Tabs>
+  <Tab title="session() with Bun.serve">
+    `session` returns a `{ complete, dispose }` object. Pass each incoming message string to `complete` and call `dispose` when the socket closes. This pattern is used by the [client-server-chat](https://github.com/tripolskypetr/agent-swarm-kit/tree/master/demo/client-server-chat) demo.
+
+    ```typescript
+    import { getAgentName, session } from "agent-swarm-kit";
+    import type { ServerWebSocket } from "bun";
+    import { SwarmName } from "./lib/swarm";
+
+    type WebSocketData = {
+      clientId: string;
+      session: ReturnType<typeof session>;
+    };
+
+    Bun.serve({
+      fetch(req, server) {
+        const clientId = new URL(req.url).searchParams.get("clientId")!;
+        console.log(`Connected clientId=${clientId}`);
+        server.upgrade<WebSocketData>(req, {
+          data: {
+            clientId,
+            session: session(clientId, SwarmName.TestSwarm),
+          },
+        });
+      },
+      websocket: {
+        async message(ws: ServerWebSocket<WebSocketData>, message: string) {
+          const { data } = JSON.parse(message);
+          const answer = await ws.data.session.complete(data);
+          ws.send(
+            JSON.stringify({
+              data: answer,
+              agentName: await getAgentName(ws.data.clientId),
+            })
+          );
+        },
+        async close(ws: ServerWebSocket<WebSocketData>) {
+          await ws.data.session.dispose();
+        },
+      },
+      hostname: "0.0.0.0",
+      port: 1337,
+    });
+    ```
+
+    The `session` object is stored in the WebSocket's `data` field so it is available in every handler without a separate map.
+  </Tab>
+  <Tab title="makeConnection() with Hono">
+    `makeConnection` uses a publish-subscribe model: you pass an outgoing callback and subscribe a `Subject` to the returned `receive` function. Disposal is handled separately with `disposeConnection`.
+
+    ```typescript
+    import { makeConnection, disposeConnection } from "agent-swarm-kit";
+    import { Subject } from "rxjs";
+
+    app.get("/api/v1/session/:clientId", upgradeWebSocket((ctx) => {
+      const clientId = ctx.req.param("clientId");
+      const incomingSubject = new Subject<string>();
+
+      return {
+        onOpen(_, ws) {
+          const receive = makeConnection(
+            async (outgoing) => ws.send(JSON.stringify(outgoing)),
+            clientId,
+            ROOT_SWARM
+          );
+          incomingSubject.subscribe(receive);
+        },
+        onMessage(event) {
+          incomingSubject.next(JSON.parse(event.data.toString()).data);
+        },
+        onClose: () => {
+          disposeConnection(clientId, ROOT_SWARM);
+        },
+      };
+    }));
+    ```
+
+    `makeConnection` is well-suited for frameworks like Hono where the WebSocket object is not available at upgrade time, only in `onOpen`.
+  </Tab>
+  <Tab title="Chat API for CLI">
+    `Chat.beginChat` initialises a session and `Chat.sendMessage` sends a message and waits for the response. Sessions created this way are disposed automatically after 15 minutes of inactivity.
+
+    ```typescript
+    import { Chat, getAgentName } from "agent-swarm-kit";
+    import * as readline from "readline";
+    import { SwarmName } from "./lib/swarm";
+
+    const CLIENT_ID = "binance-candle-chat";
+
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+    });
+
+    const askQuestion = async () => {
+      rl.question(`[${await getAgentName(CLIENT_ID)}] => `, async (input) => {
+        if (input === "exit") {
+          rl.close();
+          return;
+        }
+        const output = await Chat.sendMessage(
+          CLIENT_ID,
+          input,
+          SwarmName.TradingSwarm
+        );
+        console.log(`[${await getAgentName(CLIENT_ID)}]: ${output}`);
+        askQuestion();
+      });
+    };
+
+    await Chat.beginChat(CLIENT_ID, SwarmName.TradingSwarm);
+    askQuestion();
+    ```
+
+    The `Chat` API is the simplest option for REPL tools, test scripts, and any scenario that does not need a persistent network connection.
+  </Tab>
+</Tabs>
+
+## Disposing connections
+
+Always release session resources when a connection closes. Leaving sessions open wastes memory and keeps conversation history allocated indefinitely.
+
+| Method | Disposal call |
+|--------|--------------|
+| `session()` | `await session.dispose()` |
+| `makeConnection()` | `await disposeConnection(clientId, swarmName)` |
+| `Chat` | Automatic after 15 minutes of inactivity |

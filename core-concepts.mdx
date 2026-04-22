@@ -1,0 +1,277 @@
+---
+title: "Core concepts in Agent Swarm Kit"
+description: "Learn the mental model behind Agent Swarm Kit: agents, swarms, completions, tools, sessions, storage, state, policies, and MCP — and how they compose."
+keywords: ["agent swarm concepts", "multi-agent mental model", "swarm session", "llm tools", "rag storage"]
+---
+
+Agent Swarm Kit is built around a small set of composable primitives. Understanding how they relate to each other is the key to designing effective multi-agent systems. At the top level, a **swarm** groups **agents** together and routes each client's messages to the active agent. Each agent uses a **completion** to call an LLM and can invoke **tools** to take actions or navigate to another agent. **Sessions** manage per-client state, history, and message queuing. **Storage**, **state**, **policies**, and **MCP** are optional extensions that add memory, side-effects, content moderation, and external tooling.
+
+## Primitives
+
+<AccordionGroup>
+  <Accordion title="Agent" icon="robot">
+    An agent wraps an LLM with a system prompt, a set of tools, and a completion. It is the unit of responsibility in a swarm — each agent owns a specific domain (triage, sales, refunds, analytics).
+
+    You register an agent with `addAgent`. The required fields are `agentName`, `completion`, and `prompt`. Everything else is optional.
+
+    ```typescript
+    import { addAgent } from "agent-swarm-kit";
+
+    const SALES_AGENT = addAgent({
+      agentName: "sales-agent",
+      completion: "openai-completion",   // completion name
+      prompt: "You are a sales agent that handles all actions related to placing the order to purchase an item.",
+      tools: ["navigate-tool"],          // tool names
+      storages: ["order-storage"],       // optional storage names
+      states: ["cart-state"],            // optional state names
+      mcp: ["trading-signals-mcp"],      // optional MCP server names
+    });
+    ```
+
+    The `prompt` field sets the primary system message. You can also pass `system` (static additional prompts) or `systemDynamic` (a callback that returns prompts at runtime) for more complex configurations.
+
+    If an agent's output fails validation — empty response, malformed JSON, unknown tool call — the library automatically attempts recovery by hiding recent messages and, if that fails, returning a placeholder like "Sorry, I missed that. Could you say it again?"
+  </Accordion>
+
+  <Accordion title="Swarm" icon="sitemap">
+    A swarm is a named collection of agents with one designated default entry point. When a new session starts, the swarm routes the first message to the default agent. After that, navigation tools can switch the active agent.
+
+    ```typescript
+    import { addSwarm } from "agent-swarm-kit";
+
+    const SWARM = addSwarm({
+      swarmName: "navigation-swarm",
+      agentList: ["triage-agent", "sales-agent", "refund-agent"],
+      defaultAgent: "triage-agent",
+    });
+    ```
+
+    Agent Swarm Kit uses a **fractal star architecture**: a triage supervisor at the top routes to specialized agents, each of which can in turn have its own sub-agents. This gives you centralized coordination without a single bottleneck, predictable escalation paths, and the ability to add specialized subtrees without restructuring the whole system.
+
+    Swarms also support optional `policies` for content moderation and `persist` to save and restore navigation state across server restarts.
+  </Accordion>
+
+  <Accordion title="Completion" icon="brain">
+    A completion is the adapter between Agent Swarm Kit and an LLM provider. It takes a conversation history and a list of available tools, calls the model, and returns the response.
+
+    ```typescript
+    import { addCompletion, Adapter } from "agent-swarm-kit";
+    import { Ollama } from "ollama";
+    import OpenAI from "openai";
+
+    // Ollama (local)
+    const OLLAMA_COMPLETION = addCompletion({
+      completionName: "ollama-completion",
+      getCompletion: Adapter.fromOllama(new Ollama(), "nemotron-mini:4b"),
+    });
+
+    // OpenAI
+    const OPENAI_COMPLETION = addCompletion({
+      completionName: "openai-completion",
+      getCompletion: Adapter.fromOpenAI(
+        new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
+      ),
+    });
+    ```
+
+    The `Adapter` class ships built-in adapters for OpenAI, Ollama, Grok, Cohere, LM Studio, HuggingFace Inference, and Cortex. Because `getCompletion` is just a function, you can also pass any custom implementation — useful for mocking in unit tests.
+
+    Different agents in the same swarm can use different completions. You could use a small, fast model for triage and a larger model for detailed domain work.
+  </Accordion>
+
+  <Accordion title="Tool" icon="wrench">
+    A tool is a typed function that an agent can call during a conversation. Tools handle side effects: navigation, database writes, API calls, cart updates. Each tool has a name, a JSON schema describing its parameters, a `call` implementation, and an optional `validate` function.
+
+    ```typescript
+    import { addTool, changeAgent, execute } from "agent-swarm-kit";
+
+    addTool({
+      toolName: "navigate-tool",
+      type: "function",
+      validate: async () => true,
+      call: async (clientId, agentName, { to }) => {
+        await changeAgent(to, clientId);
+        await execute("Navigation complete. Notify the user", clientId);
+      },
+      function: {
+        name: "navigate-tool",
+        description: "Navigate to a different agent",
+        parameters: {
+          type: "object",
+          properties: {
+            to: { type: "string", description: "Target agent name" },
+          },
+          required: ["to"],
+        },
+      },
+    });
+    ```
+
+    The `function` field (or a factory callback that returns it) is what gets sent to the LLM as the tool definition. The `call` implementation is what actually runs when the model invokes the tool.
+
+    Inside a `call` you can use helper functions like `commitToolOutput` (record the result), `changeAgent` (switch active agent), `execute` (continue LLM execution), `emit` (send a message directly to the user), `commitFlush` (clear history), and `getLastUserMessage` (retrieve the last user turn).
+  </Accordion>
+
+  <Accordion title="Session" icon="rotate">
+    A session represents a single client's conversation with the swarm. It manages message history, queues concurrent `complete` calls so they execute one at a time, and tracks which agent is currently active for that client.
+
+    ```typescript
+    import { session } from "agent-swarm-kit";
+
+    const { complete, dispose } = session("client-id", "swarm-name");
+
+    const reply = await complete("Hello!");
+    await dispose(); // cleans up all resources for this client
+    ```
+
+    Key properties of a session:
+
+    - **Queued execution**: multiple concurrent `complete` calls are serialized per client, preventing race conditions.
+    - **Rotating history**: the shared history keeps the last 25 messages. When full, older messages rotate out.
+    - **Role scoping**: `assistant` and `user` messages are shared across all agents in the swarm, giving a consistent conversational context when the active agent changes. `system` and `tool` messages are agent-scoped — each agent sees only its own system prompt and tool results.
+    - **Disposal**: calling `dispose` releases all session resources. For WebSocket servers call it in the `onClose` handler.
+
+    There are also `session.scheduled` (delays execution by a configurable millisecond window) and `session.rate` (rate-limits `complete` calls) variants for specialized use cases.
+  </Accordion>
+
+  <Accordion title="Storage" icon="database">
+    Storage provides vector-backed persistent memory for agents, enabling retrieval-augmented generation (RAG). You define a storage with an embedding model, an index function that converts items to text, and a data source.
+
+    ```typescript
+    import { addStorage, addEmbedding, Storage } from "agent-swarm-kit";
+    import { Ollama } from "ollama";
+
+    const ollama = new Ollama();
+
+    const EMBEDDING = addEmbedding({
+      embeddingName: "nomic-embedding",
+      createEmbedding: async (text) => {
+        const { embedding } = await ollama.embeddings({
+          model: "nomic-embed-text",
+          prompt: text,
+        });
+        return embedding;
+      },
+      calculateSimilarity: (a, b) => {
+        // cosine similarity implementation
+        return a.reduce((sum, v, i) => sum + v * b[i], 0);
+      },
+    });
+
+    const PHONE_STORAGE = addStorage({
+      storageName: "phone-storage",
+      embedding: EMBEDDING,
+      createIndex: ({ title, description }) => `${title} ${description}`,
+      getData: () => require("./phones.json"),
+    });
+    ```
+
+    Agents list the storages they have access to in their `storages` array. At runtime, tools can query storage with `Storage.take`:
+
+    ```typescript
+    const results = await Storage.take({
+      search: "8 inch phone",
+      agentName: "sales-agent",
+      clientId,
+      storageName: "phone-storage",
+      total: 5,
+      score: 0.68,
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="State" icon="layer-group">
+    State is key-value storage scoped either to a specific client or shared globally across all clients. It is useful for things like shopping carts, user preferences, or counters that persist across multiple turns of a conversation.
+
+    ```typescript
+    import { addState, State } from "agent-swarm-kit";
+
+    addState({
+      stateName: "cart-state",
+      getState: async (clientId) => ({ items: [] }),   // initial value
+      setState: async (clientId, value) => {
+        // persist to Redis, a database, etc.
+      },
+    });
+    ```
+
+    Agents declare the states they use in their `states` array. Within a tool call, `State.get` and `State.set` read and write the current value for the active client.
+  </Accordion>
+
+  <Accordion title="Policy" icon="shield">
+    A policy is a content moderation layer applied at the swarm level. Policies can ban specific clients, filter messages that match certain patterns, or block outputs before they reach the user.
+
+    ```typescript
+    import { addPolicy } from "agent-swarm-kit";
+
+    addPolicy({
+      policyName: "content-policy",
+      getBanMessage: () => "Your message was blocked by our content policy.",
+      getBannedClients: async () => ["blocked-user-123"],
+    });
+    ```
+
+    Attach policies to a swarm via its `policies` array. The library checks each policy before executing a user message and before returning an agent response.
+  </Accordion>
+
+  <Accordion title="MCP" icon="plug">
+    MCP (Model Context Protocol) lets agents connect to external tool servers. This is the same protocol used by Claude Desktop, so any MCP-compatible server — written in Python, C#, or any other language — can be used as a tool source.
+
+    ```typescript
+    import { addMCP } from "agent-swarm-kit";
+
+    addMCP({
+      mcpName: "trading-signals-mcp",
+      serverUrl: "http://localhost:8080",
+    });
+    ```
+
+    Agents list the MCP servers they have access to in their `mcp` array. The library fetches available tools from the server at session start and exposes them to the agent alongside its native tools.
+  </Accordion>
+</AccordionGroup>
+
+## Dependency inversion
+
+All primitives — agents, tools, completions, swarms, storages, states, MCP servers — are registered and referenced by string name. The `add*` functions return the name they were given. This means you never need to import a constructed object from another module; you only need to import the string constant.
+
+```typescript
+// enums.ts
+export enum AgentName   { Triage = "triage-agent",  Sales = "sales-agent"  }
+export enum SwarmName   { Main   = "main-swarm"                             }
+export enum ToolName    { Navigate = "navigate-tool"                        }
+
+// agents/triage.ts  — imports only string constants
+import { addAgent } from "agent-swarm-kit";
+import { AgentName, ToolName } from "../enums";
+
+addAgent({
+  agentName: AgentName.Triage,
+  completion: "openai-completion",
+  prompt: "...",
+  tools: [ToolName.Navigate],
+});
+
+// swarm.ts  — assembles everything by name
+import { addSwarm } from "agent-swarm-kit";
+import { AgentName, SwarmName } from "../enums";
+
+addSwarm({
+  swarmName: SwarmName.Main,
+  agentList: [AgentName.Triage, AgentName.Sales],
+  defaultAgent: AgentName.Triage,
+});
+```
+
+Primitives are resolved lazily at runtime, so module load order does not matter. This makes it practical to split large swarms across many files without circular import problems.
+
+## How history works
+
+Each client session maintains a shared message history of up to 25 messages. The history rotates — once full, the oldest messages are dropped to make room for new ones.
+
+Only `assistant` and `user` role messages are shared across agents. When the active agent changes (for example, triage hands off to sales), the new agent sees the full conversational history in those two roles. This means the sales agent knows what the user asked for without re-asking.
+
+`system` and `tool` messages are agent-scoped. Each agent sends its own system prompt to the model, and tool call results are only visible to the agent that invoked them. This keeps each agent's context clean — a sales agent does not see refund tools, and vice versa.
+
+<Info>
+  The 25-message limit and role scoping are why triage agents should keep their navigation prompts concise. Long system prompts consume context budget that could otherwise hold more user/assistant turns.
+</Info>

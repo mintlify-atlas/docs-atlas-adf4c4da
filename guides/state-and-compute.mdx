@@ -1,0 +1,295 @@
+---
+title: "Manage agent state and computed values"
+description: "Use addState for per-client persistent data and addCompute for derived values that recalculate automatically when their state dependencies change."
+keywords: ["state", "compute", "addState", "addCompute", "SharedState", "SharedCompute", "State", "Compute", "persistence"]
+---
+
+State and compute give agents a way to store and derive structured data outside of conversation history. State holds arbitrary typed values scoped to individual clients. Compute derives values from one or more states and recalculates automatically when those states change. Both have shared variants — `SharedState` and `SharedCompute` — that operate across all clients rather than per session.
+
+## addState
+
+Register a state with `addState`. Supply a `getDefaultState` function that returns the initial value for a new client:
+
+```typescript
+import { addState } from "agent-swarm-kit";
+
+interface CartState {
+  items: Array<{ id: number; name: string; qty: number }>;
+  total: number;
+}
+
+const CART_STATE = addState<CartState>({
+  stateName: "cart-state",
+  getDefaultState: (clientId, stateName) => ({
+    items: [],
+    total: 0,
+  }),
+});
+```
+
+The return value is the state name. Pass it to `addAgent`'s `states` array so the agent can access it via the `State` utility.
+
+### IStateSchema fields
+
+<ParamField path="stateName" type="string" required>
+  Unique name for the state. Pass this to `addAgent`'s `states` array.
+</ParamField>
+
+<ParamField path="getDefaultState" type="(clientId, stateName) => T | Promise<T>" required>
+  Factory that returns the initial value when the state is first accessed for a client.
+</ParamField>
+
+<ParamField path="getState" type="(clientId, stateName, defaultState) => T | Promise<T>">
+  Custom read implementation. Called instead of the default in-memory read. Use this to load state from an external store (Redis, database) on every read.
+</ParamField>
+
+<ParamField path="setState" type="(state, clientId, stateName) => void | Promise<void>">
+  Custom write implementation. Called after every `setState` dispatch. Use this to persist the new value to an external store.
+</ParamField>
+
+<ParamField path="persist" type="boolean">
+  When `true`, the framework serialises state to persistent storage. Requires `getState` and `setState` to be implemented.
+</ParamField>
+
+<ParamField path="shared" type="boolean">
+  When `true`, all clients share one state instance. See [SharedState](#sharedstate) below.
+</ParamField>
+
+<ParamField path="middlewares" type="IStateMiddleware[]">
+  Array of middleware functions applied to the state value on every read and write. Each middleware receives `(state, clientId, stateName)` and returns the (possibly modified) state.
+</ParamField>
+
+<ParamField path="callbacks" type="Partial<IStateCallbacks>">
+  Lifecycle hooks: `onInit`, `onDispose`, `onLoad`, `onRead`, and `onWrite`.
+</ParamField>
+
+## State utility methods
+
+Use the `State` singleton inside tools and agent callbacks to read and update per-client state.
+
+### getState
+
+```typescript
+import { State } from "agent-swarm-kit";
+
+const cart = await State.getState<CartState>({
+  clientId,
+  agentName: "sales-agent",
+  stateName: "cart-state",
+});
+```
+
+### setState
+
+Accepts either a direct value or a dispatch function that receives the previous state:
+
+```typescript
+// Direct value
+await State.setState<CartState>(
+  { items: [], total: 0 },
+  { clientId, agentName: "sales-agent", stateName: "cart-state" }
+);
+
+// Dispatch function (recommended for derived updates)
+await State.setState<CartState>(
+  async (prev) => ({
+    items: [...prev.items, { id: 7, name: "Widget", qty: 1 }],
+    total: prev.total + 9.99,
+  }),
+  { clientId, agentName: "sales-agent", stateName: "cart-state" }
+);
+```
+
+The dispatch function pattern prevents race conditions when multiple tools update the same state concurrently.
+
+### clearState
+
+Resets the state to the value returned by `getDefaultState`:
+
+```typescript
+await State.clearState({
+  clientId,
+  agentName: "sales-agent",
+  stateName: "cart-state",
+});
+```
+
+## SharedState
+
+`SharedState` provides the same three methods — `getState`, `setState`, `clearState` — but operates on a single global instance shared across all clients. Use it for application-wide counters, feature flags, or shared configuration.
+
+Register with `shared: true`:
+
+```typescript
+addState({
+  stateName: "global-counter",
+  shared: true,
+  getDefaultState: () => ({ count: 0 }),
+});
+```
+
+Access with `SharedState`:
+
+```typescript
+import { SharedState } from "agent-swarm-kit";
+
+const counter = await SharedState.getState<{ count: number }>("global-counter");
+
+await SharedState.setState<{ count: number }>(
+  async (prev) => ({ count: prev.count + 1 }),
+  "global-counter"
+);
+```
+
+<Note>
+  `SharedState` methods accept only the `stateName` — there is no `clientId` or `agentName` parameter. `State` methods require both and will throw if the state is not listed in the agent's `states` array.
+</Note>
+
+## Per-client vs shared: when to use each
+
+| | `State` / `addState` | `SharedState` / `addState({ shared: true })` |
+|---|---|---|
+| Scoped to | Individual client session | All clients |
+| Typical use | Cart contents, preferences, conversation flags | Feature flags, global counters, shared config |
+| Access | `State.getState({ clientId, agentName, stateName })` | `SharedState.getState(stateName)` |
+| Agent listing | Required in `agent.states` | Not enforced at the agent level |
+
+## addCompute
+
+Compute registers a derived value that is recalculated when any of its declared `dependsOn` states change. It caches the result and only recomputes when a dependency emits a change event.
+
+```typescript
+import { addCompute } from "agent-swarm-kit";
+
+const CART_SUMMARY = addCompute<{ itemCount: number; total: number }>({
+  computeName: "cart-summary",
+  dependsOn: ["cart-state"],
+  getComputeData: async (clientId, computeName) => {
+    const cart = await State.getState<CartState>({
+      clientId,
+      agentName: "sales-agent",
+      stateName: "cart-state",
+    });
+    return {
+      itemCount: cart.items.length,
+      total: cart.total,
+    };
+  },
+});
+```
+
+### IComputeSchema fields
+
+<ParamField path="computeName" type="string" required>
+  Unique name for the compute.
+</ParamField>
+
+<ParamField path="getComputeData" type="(clientId, computeName) => T | Promise<T>" required>
+  Function that derives the computed value. Called on first access and again whenever a `dependsOn` state changes.
+</ParamField>
+
+<ParamField path="dependsOn" type="string[]">
+  Array of state names that trigger recalculation when they are updated. When any of these states emit a change via `setState`, the compute marks itself stale and recomputes on next access.
+</ParamField>
+
+<ParamField path="ttl" type="number">
+  Time-to-live in milliseconds. The cached value is discarded after this period, forcing a recompute on next access regardless of state changes.
+</ParamField>
+
+<ParamField path="shared" type="boolean">
+  When `true`, the compute result is shared across all clients (equivalent to `SharedCompute`).
+</ParamField>
+
+<ParamField path="middlewares" type="IComputeMiddleware[]">
+  Array of middleware functions applied to the computed value. Each middleware receives `(data, clientId, computeName)` and returns the (possibly modified) data.
+</ParamField>
+
+<ParamField path="callbacks" type="Partial<IComputeCallbacks>">
+  Lifecycle hooks: `onInit`, `onDispose`, `onCompute`, `onCalculate`, and `onUpdate`.
+</ParamField>
+
+## Compute utility methods
+
+### getComputeData
+
+Retrieves the current computed value, recomputing if stale:
+
+```typescript
+import { Compute } from "agent-swarm-kit";
+
+const summary = await Compute.getComputeData<{ itemCount: number; total: number }>(
+  clientId,
+  "cart-summary"
+);
+```
+
+### update
+
+Forces an immediate recomputation regardless of whether any dependency has changed:
+
+```typescript
+await Compute.update(clientId, "cart-summary");
+```
+
+## Compute vs SharedCompute
+
+The same per-client vs shared distinction applies to compute. Set `shared: true` in the schema to make the compute result global:
+
+```typescript
+addCompute({
+  computeName: "active-sessions-count",
+  shared: true,
+  dependsOn: ["global-counter"],
+  getComputeData: async () => {
+    const counter = await SharedState.getState<{ count: number }>("global-counter");
+    return { activeSessions: counter.count };
+  },
+});
+```
+
+Access the shared compute with `Compute.getComputeData` — the framework routes to the shared service internally when `shared: true` is set.
+
+## Example: cart with persisted state
+
+The following example shows a state backed by a custom persistence layer and a compute derived from it:
+
+```typescript
+import { addState, addCompute, State, Compute } from "agent-swarm-kit";
+
+interface CartState {
+  items: Array<{ id: number; name: string; price: number }>;
+}
+
+addState<CartState>({
+  stateName: "cart",
+  getDefaultState: () => ({ items: [] }),
+  getState: async (clientId) => {
+    const row = await db.query("SELECT data FROM carts WHERE client_id = $1", [clientId]);
+    return row ? JSON.parse(row.data) : { items: [] };
+  },
+  setState: async (state, clientId) => {
+    await db.query(
+      "INSERT INTO carts (client_id, data) VALUES ($1, $2) ON CONFLICT (client_id) DO UPDATE SET data = $2",
+      [clientId, JSON.stringify(state)]
+    );
+  },
+});
+
+addCompute<{ total: number; count: number }>({
+  computeName: "cart-totals",
+  dependsOn: ["cart"],
+  getComputeData: async (clientId) => {
+    const cart = await State.getState<CartState>({
+      clientId,
+      agentName: "sales-agent",
+      stateName: "cart",
+    });
+    return {
+      count: cart.items.length,
+      total: cart.items.reduce((sum, item) => sum + item.price, 0),
+    };
+  },
+});
+```
+
+When a tool calls `State.setState` to add an item to the cart, the `cart-totals` compute automatically recalculates on the next `Compute.getComputeData` call.

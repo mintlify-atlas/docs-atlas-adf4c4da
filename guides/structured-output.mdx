@@ -1,0 +1,213 @@
+---
+title: "Structured JSON output with outline schemas"
+description: "Use addOutline to get validated, schema-enforced JSON from any LLM, with automatic retries when the output fails your custom validation rules."
+keywords: ["addOutline", "structured output", "JSON schema", "IOutlineFormat", "validation", "outline"]
+---
+
+Agent Swarm Kit's outline system lets you request structured JSON from any LLM and enforce business rules on the result before returning it to your application. Define the schema, write validation functions that throw on bad data, and the framework automatically retries the completion until it either passes every check or exhausts the configured `maxAttempts` limit. This is the recommended pattern for any workflow that requires machine-readable output: trading signals, data extraction, classification, report generation.
+
+## Register an outline with `addOutline`
+
+```typescript
+import { addOutline, IOutlineFormat } from "agent-swarm-kit";
+
+const format: IOutlineFormat = {
+  type: "object",
+  properties: {
+    take_profit_price: { type: "number", description: "Take profit price in USD" },
+    stop_loss_price:   { type: "number", description: "Stop-loss price in USD" },
+    description: {
+      type: "string",
+      description: "User-friendly explanation of risks, min 10 sentences",
+    },
+    reasoning: {
+      type: "string",
+      description: "Technical analysis, min 15 sentences",
+    },
+  },
+  required: ["take_profit_price", "stop_loss_price", "description", "reasoning"],
+};
+
+addOutline({
+  outlineName: "signal-plutus",
+  completion: "grok-mini-outline",
+  prompt: "Generate crypto trading signals based on price and volume indicators in JSON format.",
+  format,
+
+  // Build the conversation history that precedes the JSON generation request
+  getOutlineHistory: async ({ history }, signalParam) => {
+    const signalReport = await signalReportService.getSignalReport(signalParam);
+    await commitReports(history, signalReport);
+    await history.push({ role: "user", content: "Generate JSON based on reports." });
+  },
+
+  validations: [
+    {
+      validate: ({ data }) => {
+        if (data.action !== "buy") return;
+        const stopLossChange = percentDiff(data.current_price, data.stop_loss_price);
+        if (stopLossChange > MAX_STOP_LOSS_PCT) {
+          throw new Error(`Stop loss must not exceed -${MAX_STOP_LOSS_PCT}%`);
+        }
+      },
+      docDescription: "Checks stop-loss price against maximum loss percentage.",
+    },
+    {
+      validate: ({ data }) => {
+        if (data.action !== "buy") return;
+        const sellChange = percentDiff(data.current_price, data.take_profit_price);
+        if (sellChange > MAX_TAKE_PROFIT_PCT) {
+          throw new Error(`Take profit must not exceed +${MAX_TAKE_PROFIT_PCT}%`);
+        }
+      },
+      docDescription: "Checks take-profit price against maximum profit percentage.",
+    },
+  ],
+
+  maxAttempts: 3,
+});
+```
+
+## `IOutlineSchema` fields
+
+<ParamField path="outlineName" type="string" required>
+  Unique name used to invoke this outline via the `Outline.json()` utility.
+</ParamField>
+
+<ParamField path="completion" type="CompletionName" required>
+  The registered completion (LLM) to use. It should be configured with JSON-mode or function-calling enabled.
+</ParamField>
+
+<ParamField path="format" type="IOutlineFormat" required>
+  The schema that describes the expected JSON structure. See the [format reference](#ioutlineformat) below.
+</ParamField>
+
+<ParamField path="getOutlineHistory" type="(arg: IOutlineArgs, ...params) => Promise<void>" required>
+  Callback invoked before each attempt. Use it to push context messages — data reports, instructions, few-shot examples — into `arg.history`. The framework then appends the completion request automatically.
+</ParamField>
+
+<ParamField path="validations" type="(IOutlineValidation | IOutlineValidationFn)[]">
+  Array of validation entries. Each entry is either a plain function or an object with `validate` and `docDescription` fields. Throw inside `validate` to fail the attempt and trigger a retry.
+</ParamField>
+
+<ParamField path="prompt" type="string | (outlineName) => string">
+  Optional user message used as the initial generation prompt. Can be a static string or a function.
+</ParamField>
+
+<ParamField path="system" type="string[] | (outlineName) => string[]">
+  Optional system prompt(s) passed to the LLM before history messages.
+</ParamField>
+
+<ParamField path="maxAttempts" type="number">
+  Maximum number of generation + validation cycles before the framework gives up. Defaults to unlimited.
+</ParamField>
+
+<ParamField path="callbacks" type="IOutlineCallbacks">
+  Lifecycle hooks: `onAttempt`, `onDocument`, `onValidDocument`, `onInvalidDocument`.
+</ParamField>
+
+## `IOutlineFormat`
+
+The `format` field accepts either a full JSON-schema object (`IOutlineSchemaFormat`) or a simplified object format (`IOutlineObjectFormat`).
+
+### `IOutlineObjectFormat` (recommended for most cases)
+
+```typescript
+const format: IOutlineFormat = {
+  type: "object",       // "json_object" for OpenAI partial JSON, "object" for Ollama / toJsonSchema
+  required: ["name", "score"],
+  properties: {
+    name:  { type: "string",  description: "Product name" },
+    score: { type: "number",  description: "Relevance score 0-1" },
+    tags:  {
+      type: "array",
+      items: { type: "string" },
+      description: "Relevant category tags",
+    },
+    meta: {
+      type: "object",
+      properties: {
+        source: { type: "string" },
+      },
+      required: ["source"],
+    },
+  },
+};
+```
+
+### `IOutlineSchemaFormat` (for full JSON schema)
+
+```typescript
+const format: IOutlineFormat = {
+  type: "json_schema",
+  json_schema: {
+    name: "trading_signal",
+    strict: true,
+    schema: { /* full JSON schema object */ },
+  },
+};
+```
+
+## Validation functions
+
+A validation function receives `IOutlineValidationArgs` which includes `data` (the parsed JSON) and all `IOutlineArgs` fields (`attempt`, `format`, `history`, `resultId`). Throw an `Error` to reject the attempt.
+
+```typescript
+import { IOutlineValidationFn } from "agent-swarm-kit";
+
+interface TradingSignal {
+  action: "buy" | "sell" | "hold";
+  confidence: number;
+}
+
+const validateConfidence: IOutlineValidationFn<TradingSignal> = ({ data, attempt }) => {
+  if (data.confidence < 0 || data.confidence > 1) {
+    throw new Error(`Confidence ${data.confidence} is outside [0, 1] range`);
+  }
+  if (data.confidence < 0.5 && attempt < 2) {
+    throw new Error("Confidence below threshold, requesting stronger signal");
+  }
+};
+```
+
+## Automatic retry behaviour
+
+When a validation function throws, the framework records the error, clears the history, calls `getOutlineHistory` again (incrementing `attempt`), and sends a new completion request. This cycle repeats until a valid document is produced or `maxAttempts` is reached.
+
+```
+Attempt 1: getOutlineHistory → complete → parse → validate → FAIL (throws)
+Attempt 2: getOutlineHistory → complete → parse → validate → PASS
+                                                              └── return IOutlineResult
+```
+
+The `IOutlineResult` returned by `Outline.json()` always includes:
+
+| Field | Type | Description |
+|---|---|---|
+| `isValid` | `boolean` | `true` if all validations passed |
+| `data` | `Data \| null` | Parsed JSON or `null` on failure |
+| `attempt` | `number` | How many attempts were made |
+| `error` | `string \| null` | Last validation error message |
+| `history` | `IOutlineMessage[]` | Full message history for debugging |
+| `resultId` | `string` | Unique ID for this execution instance |
+
+<Note>
+  The outline system is compatible with any completion registered via `addCompletion`. Configure the completion with `response_format: { type: "json_object" }` (OpenAI) or the equivalent option for your provider to maximise reliability.
+</Note>
+
+## Debugging with `dumpOutlineResult`
+
+The CLI utility `dumpOutlineResult` prints a human-readable summary of an `IOutlineResult`, including attempt count, validity, and the full message history. Run it from your project after capturing a result:
+
+```bash
+npx agent-swarm-kit dump-outline --result ./outline-result.json
+```
+
+Or call it programmatically:
+
+```typescript
+import { dumpOutlineResult } from "agent-swarm-kit";
+
+const result = await Outline.json("signal-plutus", signalParam);
+dumpOutlineResult(result);
+```

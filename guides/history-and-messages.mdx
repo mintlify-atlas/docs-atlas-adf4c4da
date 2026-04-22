@@ -1,0 +1,260 @@
+---
+title: "Message history and commit functions"
+description: "Understand the shared 25-message rotating history model, all commit functions for writing to history, and the read functions for inspecting past messages."
+---
+
+Agent Swarm Kit maintains a per-client message history that all agents in a swarm share. When the active agent changes, it reads from the same history the previous agent wrote to, so context is not lost between handoffs. History is capped at 25 messages with rotation — the oldest entry is dropped when the limit is reached. Only `user` and `assistant` role messages are shared across agents. Messages with `system` and `tool` roles are scoped to the agent that produced them, ensuring each agent sees only the tools and system instructions relevant to it.
+
+The commit functions give you direct write access to this history outside of the normal `complete` / `sendMessage` flow. Use them from tool implementations to record tool output, inject guidance, or clear context before switching agents.
+
+## Shared history model
+
+<CardGroup cols={2}>
+  <Card title="Shared across agents" icon="share-nodes">
+    `user` and `assistant` messages are visible to every agent in the swarm for a given client.
+  </Card>
+  <Card title="Agent-scoped" icon="lock">
+    `system` and `tool` messages are private to the agent that wrote them.
+  </Card>
+  <Card title="25-message rotation" icon="rotate">
+    Once the history reaches 25 entries, the oldest message is removed to make room for new ones.
+  </Card>
+  <Card title="Per-client isolation" icon="user">
+    Each `clientId` has its own independent history. Sessions do not share history with each other.
+  </Card>
+</CardGroup>
+
+## Commit functions
+
+All commit functions validate that the specified `agentName` is still the active agent before writing. If the agent has changed since the call was made — for example because a concurrent tool call triggered a navigation — the commit is silently skipped. This prevents stale agents from polluting history after a handoff.
+
+### commitToolOutput
+
+Records the result of a tool execution. Call this inside a tool's `call` handler with the `toolId` passed to it, so the model receives the tool's result in the correct message slot.
+
+```typescript
+import { commitToolOutput } from "agent-swarm-kit";
+
+addTool({
+  toolName: "navigate_to_tech_trends_tool",
+  call: async ({ toolId, clientId, agentName }) => {
+    await commitToolOutput(toolId, "Switching to Tech Trends Agent", clientId, agentName);
+    await changeToAgent(TECH_TRENDS_AGENT, clientId);
+    await execute("Continue conversation with user", clientId);
+  },
+});
+```
+
+<ParamField path="toolId" type="string" required>
+  The unique identifier of the tool call. Passed to your tool handler as `toolId`.
+</ParamField>
+
+<ParamField path="content" type="string" required>
+  The output to record. Shown to the model as the tool's response.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The client session to write to.
+</ParamField>
+
+<ParamField path="agentName" type="AgentName" required>
+  The agent performing the write. The commit is skipped if this is no longer the active agent.
+</ParamField>
+
+### commitSystemMessage
+
+Injects a system message into the active agent's history mid-conversation. Useful for dynamically suppressing behaviors — for example, telling the agent not to call a search tool again after a successful result.
+
+```typescript
+import { commitSystemMessage } from "agent-swarm-kit";
+
+await commitSystemMessage(
+  "Do not call the search tool again in this turn.",
+  clientId,
+  agentName
+);
+```
+
+<ParamField path="content" type="string" required>
+  The system instruction to inject.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The client session to write to.
+</ParamField>
+
+<ParamField path="agentName" type="string" required>
+  The agent that should receive the instruction.
+</ParamField>
+
+### commitDeveloperMessage
+
+Injects a developer-authored message into history. Behaves like `commitSystemMessage` but is marked with the `developer` role, which some models handle differently from `system`.
+
+```typescript
+import { commitDeveloperMessage } from "agent-swarm-kit";
+
+await commitDeveloperMessage("Provide a concise summary.", clientId, agentName);
+```
+
+### commitUserMessage
+
+Writes a user message to history without triggering a model completion. Use this to record a user turn that you want the model to see on the next `complete` call, without generating a response immediately.
+
+```typescript
+import { commitUserMessage } from "agent-swarm-kit";
+
+await commitUserMessage("I need a refund.", "user", clientId, agentName);
+```
+
+<ParamField path="content" type="string" required>
+  The user message text.
+</ParamField>
+
+<ParamField path="mode" type="ExecutionMode" required>
+  Execution mode for the message. Use `"user"` for standard user input.
+</ParamField>
+
+<ParamField path="clientId" type="string" required>
+  The client session to write to.
+</ParamField>
+
+<ParamField path="agentName" type="string" required>
+  The agent context for the write.
+</ParamField>
+
+### commitAssistantMessage
+
+Writes an assistant message directly to history without generating it from the model. Useful for injecting canned responses or replaying output in test scenarios.
+
+```typescript
+import { commitAssistantMessage } from "agent-swarm-kit";
+
+await commitAssistantMessage("Here is what I found.", clientId, agentName);
+```
+
+### commitFlush
+
+Clears the entire history for the client. Use before switching agents in error-recovery flows where the previous context would confuse the new agent.
+
+```typescript
+import { commitFlush, commitToolOutput, changeToAgent, executeForce } from "agent-swarm-kit";
+
+// Inside a tool: coin mismatch recovery
+const lastMessage = await getLastUserMessage(clientId);
+await commitFlush(clientId, agentName);
+await changeToAgent(AgentName.TriageAgent, clientId);
+await executeForce(lastMessage, clientId);
+```
+
+<ParamField path="clientId" type="string" required>
+  The client session whose history will be cleared.
+</ParamField>
+
+<ParamField path="agentName" type="string" required>
+  The agent performing the flush. Skipped if this agent is no longer active.
+</ParamField>
+
+### commitStopTools
+
+Prevents the next tool from executing in the current agent turn. Call this when a tool has already handled the action and you want to stop the model from chaining into another tool call.
+
+```typescript
+import { commitStopTools } from "agent-swarm-kit";
+
+await commitStopTools(clientId, agentName);
+```
+
+### cancelOutput
+
+Cancels any pending output for the client by emitting an empty string through the output channel. Use this to abort a streaming or queued response before it reaches the client.
+
+```typescript
+import { cancelOutput } from "agent-swarm-kit";
+
+await cancelOutput(clientId, agentName);
+```
+
+## Force variants
+
+Every commit function has a `Force` variant — `commitToolOutputForce`, `commitSystemMessageForce`, `commitFlushForce`, and so on. Force variants skip the active-agent check and write unconditionally. Use them when you need to write to history from outside a tool call, where the agent context may not match the active agent.
+
+```typescript
+import { commitFlushForce } from "agent-swarm-kit";
+
+// Safe to call even if agentName is no longer active:
+await commitFlushForce(clientId, agentName);
+```
+
+<Warning>
+  Force variants bypass the agent-change guard. Only use them when you deliberately want to write across agent boundaries, such as in background tasks or administrative operations.
+</Warning>
+
+## History read functions
+
+These functions let you inspect the history for a client from outside the model execution loop — for example, in a UI, a logging pipeline, or an error-recovery tool.
+
+### getLastUserMessage
+
+Returns the content of the most recent message where `role === "user"` and `mode === "user"`, or `null` if no such message exists.
+
+```typescript
+import { getLastUserMessage } from "agent-swarm-kit";
+
+const lastMessage = await getLastUserMessage(clientId);
+// Use it to re-execute after an agent switch:
+if (lastMessage) {
+  await executeForce(lastMessage, clientId);
+}
+```
+
+<ParamField path="clientId" type="string" required>
+  The client session to read from.
+</ParamField>
+
+### getLastAssistantMessage
+
+Returns the content of the most recent `assistant` message, or `null` if none exists.
+
+```typescript
+import { getLastAssistantMessage } from "agent-swarm-kit";
+
+const lastReply = await getLastAssistantMessage(clientId);
+console.log(lastReply);
+```
+
+### getUserHistory
+
+Returns all history entries where `role === "user"` and `mode === "user"` as an array of message objects.
+
+```typescript
+import { getUserHistory } from "agent-swarm-kit";
+
+const turns = await getUserHistory(clientId);
+console.log(turns.length); // number of user turns so far
+```
+
+### getAssistantHistory
+
+Returns all history entries where `role === "assistant"` as an array of message objects.
+
+```typescript
+import { getAssistantHistory } from "agent-swarm-kit";
+
+const replies = await getAssistantHistory(clientId);
+```
+
+### getRawHistory
+
+Returns the complete, unfiltered history array for the active agent — including `system`, `tool`, `user`, and `assistant` entries. Use this when you need full visibility into everything the model has seen.
+
+```typescript
+import { getRawHistory } from "agent-swarm-kit";
+
+const raw = await getRawHistory(clientId);
+raw.forEach(({ role, content }) => console.log(role, content));
+```
+
+<Note>
+  `getRawHistory` returns the history for the **currently active agent**. If you need the history as seen by a specific agent, query it while that agent is active.
+</Note>

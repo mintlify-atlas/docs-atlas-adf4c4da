@@ -1,0 +1,200 @@
+---
+title: "Content policies and persistent storage"
+description: "Define content policies to validate and ban clients, then plug in Redis-compatible persist adapters to survive process restarts across distributed services."
+keywords: ["policy", "addPolicy", "ban", "persist", "PersistBase", "PersistState", "Redis", "storage adapters"]
+---
+
+Agent Swarm Kit provides two complementary systems for production deployments: **content policies** that validate user input and output before it reaches agents, and a **persistence layer** that saves swarm state, chat history, embeddings, and session presence to the file system — or any custom backend like Redis. Both systems follow the same adapter pattern, so you can swap the default flat-file storage for a high-performance store without changing any application code.
+
+## Defining a content policy
+
+Call `addPolicy` with an `IPolicySchema` to register a policy. Policies are attached to swarms (not individual agents) via the `policy` field of `addSwarm`.
+
+```typescript
+import { addPolicy } from "agent-swarm-kit";
+
+addPolicy({
+  policyName: "content-policy",
+  docDescription: "Blocks profanity and bans repeat offenders automatically.",
+
+  // Return false to reject the input and prevent it reaching the agent
+  validateInput: async (incoming, clientId, policyName, swarmName) => {
+    if (containsProfanity(incoming)) return false;
+    return true;
+  },
+
+  // Return false to suppress this output before it reaches the user
+  validateOutput: async (outgoing, clientId, policyName, swarmName) => {
+    return true;
+  },
+
+  // Message shown to a banned client instead of the normal response
+  banMessage: "Your account has been suspended for policy violations.",
+
+  // Automatically ban the client after any failed input validation
+  autoBan: true,
+
+  // Persist ban list to disk so bans survive restarts
+  persist: true,
+});
+```
+
+### `IPolicySchema` fields
+
+<ParamField path="policyName" type="string" required>
+  Unique identifier for this policy.
+</ParamField>
+
+<ParamField path="validateInput" type="(incoming, clientId, policyName, swarmName) => boolean | Promise<boolean>">
+  Called before each user message is processed. Return `false` to reject it.
+</ParamField>
+
+<ParamField path="validateOutput" type="(outgoing, clientId, policyName, swarmName) => boolean | Promise<boolean>">
+  Called before the assistant response is sent to the client. Return `false` to suppress it.
+</ParamField>
+
+<ParamField path="getBannedClients" type="(policyName, swarmName) => SessionId[] | Promise<SessionId[]>">
+  Override the default in-memory ban list. Use this to load banned IDs from Redis or a database.
+</ParamField>
+
+<ParamField path="setBannedClients" type="(clientIds, policyName, swarmName) => void | Promise<void>">
+  Persist ban list updates. Pair with `getBannedClients` to use an external store.
+</ParamField>
+
+<ParamField path="autoBan" type="boolean">
+  When `true`, automatically calls `banClient` after any failed `validateInput`.
+</ParamField>
+
+<ParamField path="persist" type="boolean">
+  When `true`, the built-in file-system adapter serialises the ban list to `./dump/agent/`.
+</ParamField>
+
+## Managing bans at runtime
+
+The `Policy` singleton exposes three methods for manual ban management:
+
+```typescript
+import { Policy } from "agent-swarm-kit";
+
+// Ban a client immediately
+await Policy.banClient({ clientId: "user-42", swarmName: "trading-swarm", policyName: "content-policy" });
+
+// Remove a ban
+await Policy.unbanClient({ clientId: "user-42", swarmName: "trading-swarm", policyName: "content-policy" });
+
+// Check whether a client is currently banned
+const banned = await Policy.hasBan({ clientId: "user-42", swarmName: "trading-swarm", policyName: "content-policy" });
+```
+
+## Attaching policies to a swarm
+
+```typescript
+import { addSwarm } from "agent-swarm-kit";
+
+addSwarm({
+  swarmName: "trading-swarm",
+  agentList: ["triage-agent", "btc-trader-agent"],
+  defaultAgent: "triage-agent",
+  policy: ["content-policy"],
+});
+```
+
+## Persistence adapters
+
+The persistence layer is built on a hierarchy of classes. You interact with it primarily through the `Persist*` singletons, but every singleton exposes a `use*Adapter` method so you can inject a custom backend.
+
+### Class hierarchy
+
+```
+PersistBase<EntityName>          — read / write / list / remove JSON blobs
+  └── PersistList<EntityName>    — push / pop ordered numeric-key entries
+```
+
+Both classes are `makeExtendable`, meaning you can subclass them to swap the storage backend. The default backend writes atomic JSON files to `./dump/agent/`.
+
+### Available utility singletons
+
+| Singleton | Adapter method | What it stores |
+|---|---|---|
+| `PersistSwarm` | `usePersistActiveAgentAdapter` / `usePersistNavigationStackAdapter` | Active agent and navigation stack per client |
+| `PersistState` | `usePersistStateAdapter` | Arbitrary state blobs keyed by `StateName` and `clientId` |
+| `PersistStorage` | `usePersistStorageAdapter` | RAG / vector storage arrays keyed by `StorageName` |
+| `PersistMemory` | `usePersistMemoryAdapter` | Short-term memory blobs keyed by `clientId` |
+| `PersistAlive` | `usePersistAliveAdapter` | Online / offline presence flags per `SwarmName` |
+| `PersistPolicy` | `usePersistPolicyAdapter` | Ban lists for each `PolicyName` + `SwarmName` pair |
+| `PersistEmbedding` | `usePersistEmbeddingAdapter` | Embedding vector cache |
+
+### Using PersistStateUtils directly
+
+```typescript
+import { PersistStateAdapter } from "agent-swarm-kit";
+
+// Store state
+await PersistStateAdapter.setState({ balance: 1000 }, clientId, "portfolio-state");
+
+// Read it back
+const state = await PersistStateAdapter.getState(clientId, "portfolio-state", { balance: 0 });
+```
+
+### Using PersistAliveUtils for session presence
+
+```typescript
+import { PersistAliveAdapter } from "agent-swarm-kit";
+
+// Mark a client as connected
+await PersistAliveAdapter.markOnline(clientId, "trading-swarm");
+
+// Mark as disconnected (e.g., on WebSocket close)
+await PersistAliveAdapter.markOffline(clientId, "trading-swarm");
+
+// Poll or display presence
+const isOnline = await PersistAliveAdapter.getOnline(clientId, "trading-swarm");
+```
+
+<Note>
+  On startup, the default `PersistAlive` implementation resets every stored status to `false`. This prevents phantom sessions from prior runs from appearing online after a server restart.
+</Note>
+
+## Writing a custom Redis adapter
+
+To replace the flat-file backend with Redis, extend `PersistBase` and override `readValue`, `writeValue`, `hasValue`, and `keys`. Then register the class with the relevant utility singleton before your swarm initialises.
+
+```typescript
+import { PersistBase, PersistState, TPersistBaseCtor } from "agent-swarm-kit";
+import { createClient } from "redis";
+
+const redis = createClient({ url: process.env.REDIS_URL });
+await redis.connect();
+
+class RedisPersist extends PersistBase {
+  async waitForInit() {}
+
+  async readValue(entityId) {
+    const raw = await redis.get(`${this.entityName}:${entityId}`);
+    if (!raw) throw new Error(`Entity ${this.entityName}:${entityId} not found`);
+    return JSON.parse(raw);
+  }
+
+  async writeValue(entityId, entity) {
+    await redis.set(`${this.entityName}:${entityId}`, JSON.stringify(entity));
+  }
+
+  async hasValue(entityId) {
+    return (await redis.exists(`${this.entityName}:${entityId}`)) === 1;
+  }
+
+  async *keys() {
+    const pattern = `${this.entityName}:*`;
+    for await (const key of redis.scanIterator({ MATCH: pattern })) {
+      yield key.split(":").slice(1).join(":");
+    }
+  }
+}
+
+// Inject before any session is created
+PersistState.usePersistStateAdapter(RedisPersist as unknown as TPersistBaseCtor);
+```
+
+<Tip>
+  You only need to replace the adapters you actually want to move off disk. For example, you can keep the default file-system adapter for `PersistSwarm` while using Redis only for `PersistState` and `PersistStorage`.
+</Tip>

@@ -1,0 +1,366 @@
+---
+title: "Adapter class: connect to LLM providers"
+description: "Adapter wraps OpenAI, Ollama, Grok, Cohere, LMStudio, Hugging Face, and Cortex into a uniform completion function with retry logic and concurrency pooling."
+---
+
+The `Adapter` class is a singleton instance of `AdapterUtils` that translates the agent-swarm-kit completion contract into provider-specific API calls. Every method returns a `TCompleteFn`—a function that accepts `ISwarmCompletionArgs` and resolves to an `ISwarmMessage`. Each returned function is wrapped in an execution pool (`EXECPOOL_SIZE = 5`) and a retry loop (`RETRY_COUNT = 5`, `RETRY_DELAY = 5000 ms`) so transient provider errors are handled automatically without any additional configuration.
+
+## Constants
+
+| Constant | Value | Description |
+|---|---|---|
+| `EXECPOOL_SIZE` | `5` | Maximum concurrent requests per provider adapter |
+| `RETRY_COUNT` | `5` | Number of retry attempts before throwing |
+| `RETRY_DELAY` | `5000` | Milliseconds between retry attempts |
+| `TOOL_PROTOCOL_PROMPT` | XML snippet | Injected as a system message for Ollama to format tool calls |
+
+The `TOOL_PROTOCOL_PROMPT` constant contains the following instruction:
+
+```
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call>
+```
+
+## Methods
+
+### `Adapter.fromOpenAI`
+
+Creates a completion function backed by OpenAI's chat completions API.
+
+```typescript
+Adapter.fromOpenAI(
+  openai: any,
+  model?: string,
+  response_format?: { type: string }
+): TCompleteFn
+```
+
+<ParamField path="openai" type="any" required>
+  An initialised `OpenAI` client instance (from the `openai` npm package).
+</ParamField>
+
+<ParamField path="model" type="string" default="gpt-3.5-turbo">
+  The model identifier to pass to `chat.completions.create`. Any OpenAI chat model is accepted.
+</ParamField>
+
+<ParamField path="response_format" type="{ type: string }">
+  Optional response format object (e.g. `{ type: "json_object" }`) forwarded directly to the API.
+</ParamField>
+
+<Tabs>
+  <Tab title="Basic usage">
+    ```typescript
+    import OpenAI from "openai";
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+
+    const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+    const GPT4_COMPLETION = addCompletion({
+      completionName: "gpt4-completion",
+      getCompletion: Adapter.fromOpenAI(openai, "gpt-4o"),
+    });
+    ```
+  </Tab>
+  <Tab title="With JSON mode">
+    ```typescript
+    import OpenAI from "openai";
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+
+    const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+    const JSON_COMPLETION = addCompletion({
+      completionName: "json-completion",
+      getCompletion: Adapter.fromOpenAI(
+        openai,
+        "gpt-4o-mini",
+        { type: "json_object" }
+      ),
+    });
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+### `Adapter.fromOllama`
+
+Creates a completion function backed by a local Ollama instance. Prepends `TOOL_PROTOCOL_PROMPT` as a system message by default to guide tool-call formatting in models that do not natively support tool schemas.
+
+```typescript
+Adapter.fromOllama(
+  ollama: any,
+  model?: string,
+  tool_call_protocol?: string
+): TCompleteFn
+```
+
+<ParamField path="ollama" type="any" required>
+  An initialised `Ollama` client instance (from the `ollama` npm package).
+</ParamField>
+
+<ParamField path="model" type="string" default="nemotron-mini:4b">
+  The Ollama model tag to use (e.g. `"llama3.1:8b"`, `"mistral:7b"`).
+</ParamField>
+
+<ParamField path="tool_call_protocol" type="string" default="TOOL_PROTOCOL_PROMPT">
+  System prompt inserted before the message list to instruct the model on tool-call formatting. Pass an empty string or `""` to disable.
+</ParamField>
+
+<Tabs>
+  <Tab title="Default model">
+    ```typescript
+    import { Ollama } from "ollama";
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+
+    const ollama = new Ollama({ host: "http://localhost:11434" });
+
+    const OLLAMA_COMPLETION = addCompletion({
+      completionName: "ollama-completion",
+      getCompletion: Adapter.fromOllama(ollama, "nemotron-mini:4b"),
+    });
+    ```
+  </Tab>
+  <Tab title="Disable tool protocol">
+    ```typescript
+    import { Ollama } from "ollama";
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+
+    const ollama = new Ollama();
+
+    // Model natively supports tool calls — no protocol prompt needed
+    const OLLAMA_COMPLETION = addCompletion({
+      completionName: "native-tools-completion",
+      getCompletion: Adapter.fromOllama(ollama, "llama3.1:8b", ""),
+    });
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+### `Adapter.fromGrok`
+
+Creates a completion function backed by xAI's Grok API.
+
+```typescript
+Adapter.fromGrok(
+  grok: any,
+  model?: string
+): TCompleteFn
+```
+
+<ParamField path="grok" type="any" required>
+  An initialised Grok client instance. The client must expose `chat.completions.create`.
+</ParamField>
+
+<ParamField path="model" type="string" default="grok-3-mini">
+  The Grok model identifier.
+</ParamField>
+
+<Tabs>
+  <Tab title="Basic usage">
+    ```typescript
+    import OpenAI from "openai";
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+
+    // Grok uses an OpenAI-compatible client pointed at xAI's base URL
+    const grok = new OpenAI({
+      apiKey: process.env.XAI_API_KEY,
+      baseURL: "https://api.x.ai/v1",
+    });
+
+    const GROK_COMPLETION = addCompletion({
+      completionName: "grok-completion",
+      getCompletion: Adapter.fromGrok(grok, "grok-3-mini"),
+    });
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+### `Adapter.fromCohereClientV2`
+
+Creates a completion function backed by Cohere's v2 chat API.
+
+```typescript
+Adapter.fromCohereClientV2(
+  cohere: any,
+  model?: string
+): TCompleteFn
+```
+
+<ParamField path="cohere" type="any" required>
+  An initialised `CohereClientV2` instance (from the `cohere-ai` npm package).
+</ParamField>
+
+<ParamField path="model" type="string" default="command-r-08-2024">
+  The Cohere model identifier.
+</ParamField>
+
+<Tabs>
+  <Tab title="Basic usage">
+    ```typescript
+    import { CohereClientV2 } from "cohere-ai";
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+
+    const cohere = new CohereClientV2({ token: process.env.COHERE_API_KEY });
+
+    const COHERE_COMPLETION = addCompletion({
+      completionName: "cohere-completion",
+      getCompletion: Adapter.fromCohereClientV2(cohere, "command-r-08-2024"),
+    });
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+### `Adapter.fromLMStudio`
+
+Creates a completion function for an LM Studio local server. LM Studio exposes an OpenAI-compatible REST API, so this adapter accepts an `openai` client configured with LM Studio's base URL.
+
+```typescript
+Adapter.fromLMStudio(
+  openai: any,
+  model?: string,
+  response_format?: { type: string }
+): TCompleteFn
+```
+
+<ParamField path="openai" type="any" required>
+  An `OpenAI` client instance pointed at the LM Studio local server (typically `http://localhost:1234/v1`).
+</ParamField>
+
+<ParamField path="model" type="string" default="saiga_yandexgpt_8b_gguf">
+  The model name loaded in LM Studio.
+</ParamField>
+
+<ParamField path="response_format" type="{ type: string }">
+  Optional response format forwarded to the API.
+</ParamField>
+
+<Tabs>
+  <Tab title="Basic usage">
+    ```typescript
+    import OpenAI from "openai";
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+
+    const lmStudioClient = new OpenAI({
+      baseURL: "http://localhost:1234/v1",
+      apiKey: "lm-studio",
+    });
+
+    const LMS_COMPLETION = addCompletion({
+      completionName: "lmstudio-completion",
+      getCompletion: Adapter.fromLMStudio(lmStudioClient, "saiga_yandexgpt_8b_gguf"),
+    });
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+### `Adapter.fromHf`
+
+Creates a completion function backed by the Hugging Face Inference API.
+
+```typescript
+Adapter.fromHf(
+  inferenceClient: any,
+  model?: string
+): TCompleteFn
+```
+
+<ParamField path="inferenceClient" type="any" required>
+  An initialised `InferenceClient` instance (from `@huggingface/inference`).
+</ParamField>
+
+<ParamField path="model" type="string" default="openai/gpt-oss-120b">
+  The Hugging Face model identifier to use for chat completions.
+</ParamField>
+
+<Tabs>
+  <Tab title="Basic usage">
+    ```typescript
+    import { InferenceClient } from "@huggingface/inference";
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+
+    const hf = new InferenceClient(process.env.HF_TOKEN);
+
+    const HF_COMPLETION = addCompletion({
+      completionName: "hf-completion",
+      getCompletion: Adapter.fromHf(hf, "meta-llama/Llama-3.1-8B-Instruct"),
+    });
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+### `Adapter.fromCortex`
+
+Creates a completion function for a self-hosted Cortex server. Cortex is a local inference runtime that exposes an OpenAI-compatible `/v1/chat/completions` endpoint. This adapter makes raw `fetch` calls rather than using the `openai` package.
+
+```typescript
+Adapter.fromCortex(
+  model?: string,
+  baseUrl?: string
+): TCompleteFn
+```
+
+<ParamField path="model" type="string" default="tripolskypetr:gemma-3-12b-it:gemma-3-12b-it-Q4_K_S.gguf">
+  The Cortex model identifier in `owner:model:file` format.
+</ParamField>
+
+<ParamField path="baseUrl" type="string" default="http://localhost:39281/">
+  The base URL of the running Cortex server.
+</ParamField>
+
+<Tabs>
+  <Tab title="Basic usage">
+    ```typescript
+    import { Adapter, addCompletion } from "agent-swarm-kit";
+
+    const CORTEX_COMPLETION = addCompletion({
+      completionName: "cortex-completion",
+      getCompletion: Adapter.fromCortex(
+        "tripolskypetr:gemma-3-12b-it:gemma-3-12b-it-Q4_K_S.gguf",
+        "http://localhost:39281/"
+      ),
+    });
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## Token rotation with RoundRobin
+
+When a provider applies per-token rate limits (e.g. Cohere free-tier trial tokens), use `RoundRobin.create` to cycle through multiple API keys. Each call to the returned function advances to the next token in the pool.
+
+```typescript
+import { CohereClientV2 } from "cohere-ai";
+import { Adapter, RoundRobin, addCompletion } from "agent-swarm-kit";
+
+const TOKENS = [
+  process.env.COHERE_TOKEN_1!,
+  process.env.COHERE_TOKEN_2!,
+  process.env.COHERE_TOKEN_3!,
+];
+
+const COHERE_COMPLETION = addCompletion({
+  completionName: "cohere-rotating",
+  getCompletion: RoundRobin.create(
+    TOKENS,
+    (token) => Adapter.fromCohereClientV2(
+      new CohereClientV2({ token }),
+      "command-r-08-2024"
+    )
+  ),
+});
+```
+
+`RoundRobin.create(tokens, factory)` accepts an array of tokens and a factory function that converts each token into a completion function. Calls are distributed in round-robin order across all tokens.
